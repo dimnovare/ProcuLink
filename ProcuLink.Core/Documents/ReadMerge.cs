@@ -42,14 +42,24 @@ public static class ReadMerge
             parts.Any(p => p.Truncated));
     }
 
-    /// <summary>A key on the flow's list reads under the flow's name for it, accents included, so a rename reaches every document read after it.</summary>
-    public static ReadResult Named(ReadResult read, FlowFieldList? expected) => expected is null ? read : new(read.KindLabel,
+    /// <summary>
+    /// A key on the flow's list reads under the flow's name for it, accents included, so a rename reaches every document read after it.
+    /// An extra table (not on the flow's list) whose every cell repeats a value already read as a field is the reader echoing that field: it is dropped.
+    /// </summary>
+    public static ReadResult Named(ReadResult read, FlowFieldList? expected)
+    {
+        var values = read.Fields.Select(f => f.Value?.Trim()).OfType<string>().Where(v => v.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var kept = read.Tables.Where(t => expected?.Tables.Any(x => x.Key == t.Key) == true || t.Rows.Count == 0
+            || !t.Rows.All(r => r.Cells.Count > 0 && r.Cells.Values.All(c => values.Contains(c.Value?.Trim() ?? "")))).ToList();
+        if (kept.Count < read.Tables.Count) read = new(read.KindLabel, read.Fields, kept, read.Truncated);
+        return expected is null ? read : new(read.KindLabel,
         read.Fields.Select(f => expected.Fields.FirstOrDefault(x => x.Key == f.Key) is { } x ? f with { Label = x.Label } : f).ToList(),
         read.Tables.Select(t => expected.Tables.FirstOrDefault(x => x.Key == t.Key) is not { } x ? t : t with
         {
             Label = x.Label,
             Columns = t.Columns.Select(c => x.Columns.FirstOrDefault(y => y.Key == c.Key) is { } y ? c with { Label = y.Label } : c).ToList(),
         }).ToList(), read.Truncated);
+    }
 
     public static FlowFieldList KeysOf(ReadResult read) => new(
         read.Fields.Select(f => new FlowField(f.Key, f.Label, f.Type, f.Meaning, Required: false)).ToList(),

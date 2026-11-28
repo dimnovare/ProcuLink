@@ -189,10 +189,12 @@ public class DeliverDocumentJob(
     }
 
     /// <summary>Call after commit: enqueues the document's sent / send_failed webhook only when the roll-up moved it to one of those statuses.</summary>
-    public static Task AnnounceAsync(ProcuLinkDbContext db, IBackgroundJobClient jobs, FlowDocument doc, string before, ILogger logger, CancellationToken ct) =>
-        doc.Status is DocumentStatus.Sent or DocumentStatus.SendFailed && doc.Status != before
-            ? FlowWebhook.EnqueueAsync(db, jobs, doc, doc.Status == DocumentStatus.Sent ? FlowWebhookEvent.Sent : FlowWebhookEvent.SendFailed, logger, ct)
-            : Task.CompletedTask;
+    public static Task AnnounceAsync(ProcuLinkDbContext db, IBackgroundJobClient jobs, FlowDocument doc, string before, ILogger logger, CancellationToken ct)
+    {
+        if (doc.Status is not (DocumentStatus.Sent or DocumentStatus.SendFailed) || doc.Status == before) return Task.CompletedTask;
+        if (doc.Status == DocumentStatus.Sent) DocumentRechecker.EnqueueSameSender(jobs, doc);
+        return FlowWebhook.EnqueueAsync(db, jobs, doc, doc.Status == DocumentStatus.Sent ? FlowWebhookEvent.Sent : FlowWebhookEvent.SendFailed, logger, ct);
+    }
 
     public static void LogDeadLetter(ILogger logger, FlowDelivery delivery, string reasonClass) =>
         logger.LogWarning("Flow delivery {DeliveryId} (org {OrgId}, {Protocol}) dead-lettered: {ReasonClass}.", delivery.Id, delivery.OrgId, delivery.Protocol, reasonClass);

@@ -28,6 +28,18 @@ public sealed class ReadMergeTests
     }
 
     [Fact]
+    public void An_extra_table_that_only_repeats_a_read_value_is_dropped_and_a_listed_one_is_kept()
+    {
+        var payment = new ReadTable("payment_details", "Payment details", [new ReadColumn("payment_method", "Payment method", FieldTypes.Text, null)],
+            [new ReadRow(new Dictionary<string, ReadCell> { ["payment_method"] = new ReadCell(" bank transfer", 0.9, null, false, false) })], false);
+        var read = new ReadResult("Invoice", [F("payment_method", "Bank transfer")], [payment, Table("lines", ["sku"], "A")]);
+        var listed = new FlowFieldList([], [new FlowTable("payment_details", "Payment details", [])]);
+
+        ReadMerge.Named(read, null).Tables.Select(t => t.Key).Should().Equal("lines");
+        ReadMerge.Named(read, listed).Tables.Select(t => t.Key).Should().Equal("payment_details", "lines");
+    }
+
+    [Fact]
     public void One_part_comes_back_as_it_is()
     {
         var only = new ReadResult("Invoice", [F("a", "1")]);
