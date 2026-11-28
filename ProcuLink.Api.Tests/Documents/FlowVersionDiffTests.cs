@@ -27,7 +27,7 @@ public class FlowVersionDiffTests
         FlowVersionDiff.Between(null, cur).Should().BeEquivalentTo([new FlowVersionChange("version", "first", [])]);
         FlowVersionDiff.Between(prev, cur).Select(c => $"{c.Section}.{c.Action}:{string.Join(",", c.Names)}").Should().Equal(
             "value.added:New", "value.removed:Old", "value.renamed:Reference", "value.meaning:Total", "check.added:Total,Qty",
-            "table.renamed:Items", "standard.added:ubl-order", "output.removed:Old file", "output.contents:Invoice file", "output.when:Invoice file");
+            "table.renamed:Items", "standard.added:ubl-2-1-order", "output.removed:Old file", "output.contents:Invoice file", "output.when:Invoice file");
         FlowVersionDiff.Between(cur, cur).Should().BeEmpty();
     }
 }
