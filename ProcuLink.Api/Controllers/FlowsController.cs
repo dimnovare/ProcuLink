@@ -146,8 +146,15 @@ public sealed class FlowsController(
         var ids = versions.Select(v => v.PublishedBy).OfType<string>().Distinct().ToList();
         var emails = await db.Set<AppUser>().AsNoTracking().Where(u => ids.Contains(u.ClerkUserId))
             .ToDictionaryAsync(u => u.ClerkUserId, u => u.Email, ct);
+        // Snapshots carry logos, so only the latest 50 versions (and the one before them) say what changed.
+        var snaps = (await db.Set<FlowVersion>().AsNoTracking().Where(v => v.OrgId == orgId && v.FlowId == id)
+            .OrderByDescending(v => v.VersionNo).Take(51).Select(v => new { v.VersionNo, v.SnapshotJson }).ToListAsync(ct))
+            .ToDictionary(v => v.VersionNo, v => DocumentJson.Deserialize<FlowSnapshot>(v.SnapshotJson));
+        IReadOnlyList<FlowVersionChange>? Changes(int no) =>
+            snaps.GetValueOrDefault(no) is { } cur && (no == 1 || snaps.ContainsKey(no - 1))
+                ? FlowVersionDiff.Between(no == 1 ? null : snaps[no - 1], cur) : null;
         return Ok(versions.Select(v => new FlowVersionDto(v.VersionNo, v.PublishedAt,
-            v.PublishedBy is { } by ? emails.GetValueOrDefault(by) : null, v.VersionNo == flow.PublishedVersionNo)));
+            v.PublishedBy is { } by ? emails.GetValueOrDefault(by) : null, v.VersionNo == flow.PublishedVersionNo, Changes(v.VersionNo))));
     }
 
     [HttpPost("{id:guid}/versions/{versionNo:int}/restore")]

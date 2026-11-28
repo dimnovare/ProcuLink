@@ -18,7 +18,8 @@ public sealed record FlowSummaryOutputDto(string Name, string Format, string? St
 public sealed record FlowSummaryDto(int NeedsYou, int CouldNotSend, int CouldNotRead, DateTime? LastDocumentAt,
     IReadOnlyList<string> WaysIn, IReadOnlyList<FlowSummaryOutputDto> Outputs);
 
-public record FlowVersionDto(int VersionNo, DateTime PublishedAt, string? PublishedBy, bool Live);
+/// <summary><paramref name="Changes"/>: what this version changed from the one before; null beyond the latest 50 versions.</summary>
+public record FlowVersionDto(int VersionNo, DateTime PublishedAt, string? PublishedBy, bool Live, IReadOnlyList<FlowVersionChange>? Changes = null);
 
 public record CreateFlowRequest(string Name);
 
