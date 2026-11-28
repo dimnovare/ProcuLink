@@ -264,6 +264,49 @@ public sealed class AutomaticSendTests(DocumentEngineTestFactory factory, Postgr
     }
 
     [Fact]
+    public async Task Sending_one_document_clears_the_sender_check_on_the_others_waiting_from_that_address()
+    {
+        var now = DateTime.UtcNow;
+        var flow = new Flow
+        {
+            Id = Guid.NewGuid(), OrgId = Org, Name = "Synthetic flow", FieldsConfirmed = true, Automation = FlowAutomation.Auto, CreatedAt = now, UpdatedAt = now,
+            FieldsJson = DocumentJson.Serialize(FlowFieldList.Empty),
+        };
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ProcuLinkDbContext>();
+        db.Flows.Add(flow);
+        var rechecker = scope.ServiceProvider.GetRequiredService<DocumentRechecker>();
+        var from = $"siblings-{Guid.NewGuid():N}@example.test";
+        var read = new ReadResult("Invoice", []);
+        var (sent, waiting) = (NewDoc(), NewDoc());
+        foreach (var d in new[] { sent, waiting }) await rechecker.ApplyAsync(d, flow, read, CancellationToken.None);
+        await db.SaveChangesAsync();
+        bool Held(FlowDocument doc) => DocumentJson.Deserialize<List<DocumentCheck>>(doc.ChecksJson).Any(c => c.Code == DocumentChecks.NewSender && !c.Passed);
+        Held(waiting).Should().BeTrue();
+
+        sent.Status = DocumentStatus.Sent;
+        await db.SaveChangesAsync();
+        var queued = factory.Enqueued<DocumentRechecker>();
+        DocumentRechecker.EnqueueSameSender(factory.Jobs.Object, sent);
+        factory.Enqueued<DocumentRechecker>().Should().Be(queued + 1);
+        await rechecker.RecheckSameSenderAsync(Org, sent.Id, CancellationToken.None);
+
+        Held(waiting).Should().BeFalse();
+        waiting.Status.Should().Be(DocumentStatus.Ready);
+
+        FlowDocument NewDoc()
+        {
+            var doc = new FlowDocument
+            {
+                Id = Guid.NewGuid(), OrgId = Org, FlowId = flow.Id, FileName = "synthetic.csv", ContentType = "text/csv", SourceFileKey = "k",
+                Source = IntakeKind.Email, SourceRef = from, Status = DocumentStatus.Received, ReadAt = now, ReadJson = DocumentJson.Serialize(read), CreatedAt = now, UpdatedAt = now,
+            };
+            db.FlowDocuments.Add(doc);
+            return doc;
+        }
+    }
+
+    [Fact]
     public async Task An_unconfirmed_sender_waits_even_when_known_and_sending_it_trusts_nobody()
     {
         var now = DateTime.UtcNow;

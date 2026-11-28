@@ -184,7 +184,11 @@ public sealed class DocumentSender(ProcuLinkDbContext db, IBillingService billin
         // The send is committed. An enqueue failure leaves the rows queued for the sweep; it must not undo the send.
         foreach (var d in queued) DeliverDocumentJob.Enqueue(jobs, d.Id, d.OrgId);
         // Sent here only when nothing is left to deliver; otherwise DeliverDocumentJob announces the end, so a send is announced once.
-        if (doc.Status == DocumentStatus.Sent) await FlowWebhook.EnqueueAsync(db, jobs, doc, FlowWebhookEvent.Sent, logger, CancellationToken.None);
+        if (doc.Status == DocumentStatus.Sent)
+        {
+            DocumentRechecker.EnqueueSameSender(jobs, doc);
+            await FlowWebhook.EnqueueAsync(db, jobs, doc, FlowWebhookEvent.Sent, logger, CancellationToken.None);
+        }
         // Every committed send, not only the first (a funnel takes the first). Mode only: never content, names or addresses.
         await analytics.CaptureAsync(doc.OrgId, userId, "document_sent",
             new Dictionary<string, object?> { ["mode"] = mode.ToString().ToLowerInvariant() }, CancellationToken.None);

@@ -1,3 +1,4 @@
+using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using ProcuLink.Core.Documents;
 using ProcuLink.Core.Entities;
@@ -23,6 +24,34 @@ public sealed class DocumentRechecker(ProcuLinkDbContext db, DocumentEngineGate 
         var batch = new OutputRuleChecks.Batch();
         foreach (var doc in pending)
             await ApplyAsync(doc, flow, DocumentJson.Deserialize<ReadResult>(doc.ReadJson), ct, config, batch);
+    }
+
+    /// <summary>Call once a document is sent or downloaded: its address is now trusted, so the others waiting from it are checked again (after the commit, in a job).</summary>
+    public static void EnqueueSameSender(IBackgroundJobClient jobs, FlowDocument sent)
+    {
+        if (sent.IsSample || sent.SenderUnconfirmed || !IntakeKind.Mail.Contains(sent.Source) || string.IsNullOrWhiteSpace(sent.SourceRef)) return;
+        var (org, id) = (sent.OrgId, sent.Id);
+        jobs.Enqueue<DocumentRechecker>(r => r.RecheckSameSenderAsync(org, id, CancellationToken.None));
+    }
+
+    /// <summary>Rechecks and saves the documents waiting for review, on flows that send by themselves, emailed from the sent document's address.</summary>
+    public async Task RecheckSameSenderAsync(Guid orgId, Guid sentId, CancellationToken ct)
+    {
+        var sender = (await db.FlowDocuments.Where(d => d.OrgId == orgId && d.Id == sentId).Select(d => d.SourceRef).FirstOrDefaultAsync(ct))?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(sender)) return;
+        var waiting = await db.FlowDocuments
+            .Where(d => d.OrgId == orgId && d.Id != sentId && d.Status == DocumentStatus.NeedsReview && d.ReadAt != null && d.StatusReason != "duplicate_file"
+                && !d.IsSample && IntakeKind.Mail.Contains(d.Source) && d.SourceRef != null && d.SourceRef.Trim().ToLower() == sender)
+            .ToListAsync(ct);
+        foreach (var group in waiting.GroupBy(d => d.FlowId))
+        {
+            var flow = await db.Flows.FirstOrDefaultAsync(f => f.OrgId == orgId && f.Id == group.Key, ct);
+            if (flow is null || !FlowAutomation.SendsByItself(flow.Automation)) continue;
+            var config = await FlowConfigLoader.CurrentAsync(db, flow, ct);
+            var batch = new OutputRuleChecks.Batch();
+            foreach (var doc in group) await ApplyAsync(doc, flow, DocumentJson.Deserialize<ReadResult>(doc.ReadJson), ct, config, batch);
+        }
+        await db.SaveChangesAsync(ct);
     }
 
     public async Task ApplyAsync(FlowDocument doc, Flow flow, ReadResult read, CancellationToken ct, FlowConfig? config = null, OutputRuleChecks.Batch? batch = null)

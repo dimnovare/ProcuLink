@@ -203,6 +203,7 @@ public sealed class InboxController(
             if (!await DocumentSort.ClaimAsync(db, doc, DocumentStatus.Sent, ct, DocumentSort.Downloaded)) return Conflict(new { error = "not_in_inbox" });
             DocumentSort.MarkDownloaded(db, doc, request.Format, tenant.ClerkUserId);
             await db.SaveChangesAsync(CancellationToken.None);
+            DocumentRechecker.EnqueueSameSender(jobs, doc);
         }
         Response.Headers[HeaderNames.CacheControl] = "no-store";
         Response.Headers["X-Content-Type-Options"] = "nosniff";
