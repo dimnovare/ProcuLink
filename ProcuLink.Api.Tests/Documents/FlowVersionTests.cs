@@ -240,6 +240,7 @@ public class FlowVersionTests(DocumentEngineTestFactory factory) : IClassFixture
         versions.GetArrayLength().Should().Be(1);
         versions[0].GetProperty("versionNo").GetInt32().Should().Be(1);
         versions[0].GetProperty("live").GetBoolean().Should().BeTrue();
+        versions[0].GetProperty("changes")[0].GetProperty("action").GetString().Should().Be("first");
     }
 
     [Fact]
