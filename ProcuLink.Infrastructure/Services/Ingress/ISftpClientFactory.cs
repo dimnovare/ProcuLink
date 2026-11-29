@@ -54,8 +54,9 @@ public interface ISftpSession : IDisposable
     /// <summary>
     /// <see cref="ListFileNames"/> with each file's size and last write time, so a rewritten file reads as new.
     /// Only the flow pickup lists this way; the default throws rather than invent a size or a time.
+    /// <paramref name="ct"/> stops a listing between the server's pages.
     /// </summary>
-    IEnumerable<RemoteFile> ListFiles(string remoteDirectory) => throw new NotSupportedException();
+    IEnumerable<RemoteFile> ListFiles(string remoteDirectory, CancellationToken ct) => throw new NotSupportedException();
 
     /// <summary>
     /// Download the file at <paramref name="remotePath"/> into a new <see cref="MemoryStream"/>

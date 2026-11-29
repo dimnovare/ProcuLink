@@ -158,7 +158,7 @@ public sealed class InboundEmailRouter : IInboundEmailRouter
         var limit = await _billing.CheckOrderLimitAsync(orgId, ct);
         if (!limit.Allowed) return await PausedAsync(limit);
 
-        var usable = 0;
+        int usable = 0, tooLarge = 0, unopenable = 0;
         var accepted = _flows.AcceptedFormats(orgId);
         var messageKey = $"postmark:{payload.ProviderMessageId ?? Guid.NewGuid().ToString("N")}";
         var wanted = payload.Attachments.Where(a =>
@@ -210,6 +210,14 @@ public sealed class InboundEmailRouter : IInboundEmailRouter
             if (result.Limit is { Allowed: false } refused) return await PausedAsync(refused);
 
             var documentId = result.Document?.Id ?? IntakeLedger.Refused;
+            if (result.Document is null)
+            {
+                // Refused at the door (too large, won't open, not a type we read): the sender gets no bounce, so leave a trace.
+                if (result.Error == "file_too_large") tooLarge++; else unopenable++;
+                await WriteAuditAsync(orgId, "inbound_email.attachment_refused",
+                    payload with { Attachments = new[] { new InboundAttachment(att.FileName, att.ContentType, Array.Empty<byte>()) } }, ct,
+                    extra: new { reason = result.Error });
+            }
             await _db.FlowIntakeItems
                 .Where(i => i.OrgId == orgId && i.Id == claim.Id)
                 .ExecuteUpdateAsync(s => s.SetProperty(i => i.DocumentId, documentId), CancellationToken.None);
@@ -217,11 +225,12 @@ public sealed class InboundEmailRouter : IInboundEmailRouter
 
         intake.LastRunAt = DateTime.UtcNow;
         intake.LastStatus = "ok";
-        intake.LastMessage = wanted[true].Any()
-            ? $"An email from {payload.FromEmail} had an attachment we could not decode, so it was not taken in."
-            : usable == 0
-                ? $"An email from {payload.FromEmail} had no file we can read attached."
-                : null;
+        var notes = new List<string>();
+        if (wanted[true].Any()) notes.Add($"An email from {payload.FromEmail} had an attachment we could not decode, so it was not taken in.");
+        else if (usable == 0) notes.Add($"An email from {payload.FromEmail} had no file we can read attached.");
+        if (tooLarge > 0) notes.Add($"Skipped {tooLarge} file(s) over {IngressLimits.MaxFileBytes / (1024 * 1024)} MB from {payload.FromEmail}.");
+        if (unopenable > 0) notes.Add($"Skipped {unopenable} file(s) from {payload.FromEmail} that could not be opened.");
+        intake.LastMessage = notes.Count > 0 ? string.Join(" ", notes) : null;
         await _db.SaveChangesAsync(ct);
         return new InboundEmailResult(true, orgId, Array.Empty<Guid>(), null);
     }

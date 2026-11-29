@@ -143,6 +143,20 @@ public sealed class InboundEmailFlowPostgresTests(PostgresContainerFixture postg
             (await db.FlowIntakes.AsNoTracking().SingleAsync(i => i.OrgId == orgId)).LastMessage);
     }
 
+    [DockerRequiredFact]
+    public async Task A_refused_attachment_leaves_an_audit_row_and_says_so()
+    {
+        var (orgId, _, to) = await SeedAsync(enabled: true);
+        var result = await RouteAsync(Payload(to, "msg-1"), new RefusingSubmitter());
+
+        Assert.True(result.Success);
+        await using var db = new ProcuLinkDbContext(_options!);
+        var audit = await db.AuditEvents.AsNoTracking().SingleAsync(e => e.OrgId == orgId && e.Action == "inbound_email.attachment_refused");
+        Assert.Contains("unreadable_file", audit.Payload!.RootElement.GetRawText());
+        Assert.Equal("Skipped 1 file(s) from buyer@example.test that could not be opened.",
+            (await db.FlowIntakes.AsNoTracking().SingleAsync(i => i.OrgId == orgId)).LastMessage);
+    }
+
     private static InboundEmailPayload Payload(string to, string messageId) => new(
         "buyer@example.test", to, "Docs",
         [new InboundAttachment("a.pdf", "application/pdf", Encoding.UTF8.GetBytes("%PDF-1.4 test"))],
@@ -189,6 +203,17 @@ public sealed class InboundEmailFlowPostgresTests(PostgresContainerFixture postg
         public Task<FlowSubmitResult> SubmitAsync(
             Guid orgId, Guid flowId, Stream content, string fileName, string contentType,
             string source, string? sourceRef, string? userId, CancellationToken ct, bool senderUnconfirmed) => throw new IOException("storage down");
+
+        public IReadOnlyList<string> AcceptedFormats(Guid orgId) => DocumentFormats.Base;
+    }
+
+    /// <summary>A file the door refuses, as a password-protected PDF is.</summary>
+    private sealed class RefusingSubmitter : IFlowDocumentSubmitter
+    {
+        public Task<FlowSubmitResult> SubmitAsync(
+            Guid orgId, Guid flowId, Stream content, string fileName, string contentType,
+            string source, string? sourceRef, string? userId, CancellationToken ct, bool senderUnconfirmed) =>
+            Task.FromResult(new FlowSubmitResult(null, "unreadable_file", null));
 
         public IReadOnlyList<string> AcceptedFormats(Guid orgId) => DocumentFormats.Base;
     }

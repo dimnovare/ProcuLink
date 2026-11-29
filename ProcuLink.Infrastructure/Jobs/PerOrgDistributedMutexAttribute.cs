@@ -36,8 +36,8 @@ public sealed class PerOrgDistributedMutexAttribute : JobFilterAttribute, IServe
 
     /// <summary>
     /// How long to wait to acquire the per-org lock before giving up. A waiting activation that
-    /// times out throws (Hangfire treats the job as failed and retries it later) rather than
-    /// running the body concurrently with the holder.
+    /// times out is cancelled (it ends without running and without failing; the next dispatch
+    /// tries again) rather than running the body concurrently with the holder.
     /// </summary>
     private readonly TimeSpan _timeout;
 
@@ -54,8 +54,16 @@ public sealed class PerOrgDistributedMutexAttribute : JobFilterAttribute, IServe
         var resource = BuildResource(context.BackgroundJob.Job);
         // AcquireDistributedLock blocks up to _timeout, then throws — a waiting activation never
         // runs the body alongside the holder. The handle is stashed for release in OnPerformed.
-        var handle = context.Connection.AcquireDistributedLock(resource, _timeout);
-        context.Items[LockHandleKey] = handle;
+        try
+        {
+            context.Items[LockHandleKey] = context.Connection.AcquireDistributedLock(resource, _timeout);
+        }
+        // The previous run still holds the lock: skip this one quietly. Hangfire.PostgreSql throws its own
+        // type (not referenced here), other storages the Hangfire.Core one.
+        catch (Exception e) when (e is DistributedLockTimeoutException || e.GetType().Name == "PostgreSqlDistributedLockException")
+        {
+            context.Canceled = true;
+        }
     }
 
     public void OnPerformed(PerformedContext context)
