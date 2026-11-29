@@ -17,6 +17,8 @@ using ProcuLink.Infrastructure.Services.Dispatchers;
 using ProcuLink.Infrastructure.Services.Google;
 using ProcuLink.Core.Services.Google;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using ProcuLink.Core.Services.Delivery;
 using Xunit;
 using static ProcuLink.Api.Services.Documents.FlowDestinationService;
 using static ProcuLink.Api.Tests.Documents.DocumentEngineTestFactory;
@@ -382,5 +384,69 @@ public class FlowDestinationTests(DocumentEngineTestFactory factory) : IClassFix
         (await refused.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString().Should().Be("destination_in_use");
         using var check = factory.Services.CreateScope();
         check.ServiceProvider.GetRequiredService<ProcuLinkDbContext>().Set<FlowDestination>().Any(d => d.Id == failed.Id).Should().BeTrue();
+    }
+
+    private List<(string Url, string Creds)> RecordSends()
+    {
+        var sent = new List<(string, string)>();
+        factory.Dispatcher.Setup(x => x.DispatchAsync(It.IsAny<byte[]>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<SupplierDeliveryConfig>(),
+                It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .Callback((byte[] _, string _, string _, SupplierDeliveryConfig c, string creds, CancellationToken _, string? _, bool _) =>
+                sent.Add((JsonDocument.Parse(c.ConfigJson).RootElement.GetProperty("url").GetString()!, creds)))
+            .ReturnsAsync(new DeliveryResult(true, null, 200));
+        return sent;
+    }
+
+    [Fact]
+    public async Task A_workspace_that_cannot_send_documents_cannot_send_tests_either()
+    {
+        var http = factory.ClientFor(OrgA);
+        var id = (await (await http.PostAsJsonAsync("/api/destinations", new { name = "Paused", protocol = "http", config = new { url = "https://supplier.example/in" } }))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var sent = RecordSends();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProcuLinkDbContext>();
+            (await db.Organisations.SingleAsync(o => o.Id == OrgA)).AccountStatus = "past_due";
+            await db.SaveChangesAsync();
+        }
+        try
+        {
+            foreach (var refused in new[]
+            {
+                await http.PostAsync($"/api/destinations/{id}/test", null),
+                await http.PostAsJsonAsync($"/api/documents/{Guid.NewGuid()}/outputs/test", new { format = "csv", destinationId = id, template = new ProcuLink.Core.Services.Mapping.OutputNodeTemplate() }),
+            })
+            {
+                refused.StatusCode.Should().Be(HttpStatusCode.Conflict);
+                (await refused.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString().Should().Be("processing_paused");
+            }
+            sent.Should().BeEmpty();
+        }
+        finally
+        {
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ProcuLinkDbContext>();
+            (await db.Organisations.SingleAsync(o => o.Id == OrgA)).AccountStatus = "active";
+            await db.SaveChangesAsync();
+        }
+    }
+
+    [Fact]
+    public async Task A_saved_login_does_not_follow_the_destination_to_a_new_address()
+    {
+        var http = factory.ClientFor(OrgA);
+        object Body(string url, object? credentials = null) => new { name = "Supplier API", protocol = "http", config = new { url }, credentials };
+        var id = (await (await http.PostAsJsonAsync("/api/destinations", Body("https://supplier.example/in", new { type = "bearer", token = "saved-secret" })))
+            .Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        var moved = await http.PutAsJsonAsync($"/api/destinations/{id}", Body("https://elsewhere.example/in"));
+        moved.StatusCode.Should().Be((HttpStatusCode)422);
+        (await moved.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("detail").GetString().Should().Be("You changed the address. Enter the login again to save.");
+        (await http.PutAsJsonAsync($"/api/destinations/{id}", Body("https://supplier.example/in"))).StatusCode.Should().Be(HttpStatusCode.OK); // unchanged: kept
+
+        var sent = RecordSends();
+        (await http.PostAsync($"/api/destinations/{id}/test", null)).StatusCode.Should().Be(HttpStatusCode.OK);
+        sent.Should().ContainSingle().Which.Should().Be(("https://supplier.example/in", """{"type":"bearer","token":"saved-secret"}"""));
     }
 }

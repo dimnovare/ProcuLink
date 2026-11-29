@@ -104,7 +104,7 @@ public class HttpDeliveryDispatcher : IDeliveryDispatcher
             {
                 _logger.LogWarning(
                     "HTTP delivery blocked by SSRF guard for URL '{Url}': {Reason}",
-                    httpCfg.Url, guardResult.Reason);
+                    TelemetryRedactor.SafeDestination(httpCfg.Url), guardResult.Reason);
                 // A name that does not exist is said plainly; the technical reason stays in the log above.
                 return new DeliveryResult(false, guardResult.Unresolved
                     ? "We couldn't find that web address."

@@ -345,6 +345,16 @@ builder.Services.AddRateLimiter(options =>
     // The Peppol receiver lookup makes outbound DNS + SMP calls to third parties: a per-user cap so it is never a scanner.
     options.AddPolicy("peppol-lookup", ctx => Window(ctx, "peppol-lookup", permit: 30, seconds: 60));
 
+    // A destination test is a real send at our cost (an email goes from our domain). Per WORKSPACE, so more admins are not
+    // more sends: plenty for a person pressing Test, useless for bulk mail. A bucket of 5 that refills one every 2 minutes:
+    // 5 at once, then about 30 an hour.
+    options.AddPolicy("destination-test", ctx => RateLimitPartition.GetTokenBucketLimiter(
+        "destination-test:" + (ctx.Items[CurrentTenantService.Items.OrganisationId] is Guid org ? org.ToString() : PartitionKey(ctx)),
+        _ => new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 5, TokensPerPeriod = 1, ReplenishmentPeriod = TimeSpan.FromMinutes(2), AutoReplenishment = true, QueueLimit = 0,
+        }));
+
     // Global backstop: every request (including ones with no named policy) is
     // bounded per partition. Generous so it never bites normal usage, but it
     // closes the "endpoint with no [EnableRateLimiting]" gap.
@@ -378,7 +388,10 @@ builder.Services.AddRateLimiter(options =>
         await context.HttpContext.Response.WriteAsJsonAsync(
             new
             {
-                error = "Rate limit exceeded. Please slow down and retry shortly.",
+                // A refused destination test says so with a code; every other throttle keeps the sentence.
+                error = context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName == "destination-test"
+                    ? "test_limit"
+                    : "Rate limit exceeded. Please slow down and retry shortly.",
                 retryAfterSeconds = retryAfter,
             }, ct);
     };
