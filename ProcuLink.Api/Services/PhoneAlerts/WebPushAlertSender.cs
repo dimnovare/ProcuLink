@@ -34,7 +34,7 @@ public sealed class WebPushAlertSender(IHttpClientFactory http, IConfiguration c
             {
                 Subject = config["WebPush:Subject"] ?? "mailto:support@proculink.eu",
             };
-            // No in-process retry on 429: the next run (5 minutes) is the retry.
+            // No in-process retry on 429: the next run (5 minutes) is the retry, as PhoneAlertJob keeps the watermark on Failed.
             await new PushServiceClient(http.CreateClient(HttpClientName)) { AutoRetryAfter = false }
                 .RequestPushMessageDeliveryAsync(subscription, message, vapid, VapidAuthenticationScheme.Vapid, ct);
             return PushResult.Sent;

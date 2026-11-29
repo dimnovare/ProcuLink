@@ -143,11 +143,37 @@ public class PhoneAlertJobTests(DocumentEngineTestFactory factory) : IClassFixtu
         var devices = await Devices();
         devices.Should().NotContain(d => d.Endpoint == Endpoint("d1"));
         sender.Sent.Should().ContainSingle(s => s.Endpoint == Endpoint("d1"));
-        devices.Single(d => d.Endpoint == Endpoint("d2")).LastCheckedAt.Should().Be(now);
+        devices.Single(d => d.Endpoint == Endpoint("d2")).LastCheckedAt.Should().Be(before);
         sender.Sent.Should().Contain(s => s.Endpoint == Endpoint("d3"));
         devices.Should().ContainSingle(d => d.Endpoint == Endpoint("shared")).Which.OrgId.Should().Be(OrgB);
         sender.Sent.Where(s => s.Endpoint == Endpoint("shared"))
             .Should().NotBeEmpty().And.OnlyContain(s => Parse(s.Json).GetProperty("count").GetInt32() == 2);
+    }
+
+    [Fact]
+    public async Task An_alert_the_push_service_refused_is_sent_by_the_next_run_once_and_not_after_an_hour()
+    {
+        var now = DateTime.UtcNow.Date.AddHours(10);
+        var before = now.AddMinutes(-30);
+        await Seed(db =>
+        {
+            Doc(db, OrgA, DocumentStatus.NeedsReview, "document.read", now.AddMinutes(-10));
+            db.AddRange(Device(OrgA, "r1", before), Device(OrgA, "old", now.AddHours(-2)));
+        });
+
+        var sender = new CapturingAlertSender();
+        sender.Results[Endpoint("r1")] = PushResult.Failed; // a 503, a 429 or a timeout
+        sender.Results[Endpoint("old")] = PushResult.Failed;
+        await Run(sender, now);
+        (await Devices()).Single(d => d.Endpoint == Endpoint("r1")).LastCheckedAt.Should().Be(before);
+        (await Devices()).Single(d => d.Endpoint == Endpoint("old")).LastCheckedAt.Should().Be(now); // too old to keep retrying
+
+        sender.Results.Remove(Endpoint("r1"));
+        await Run(sender, now.AddMinutes(5));
+        await Run(sender, now.AddMinutes(10));
+        sender.Sent.Where(s => s.Endpoint == Endpoint("r1")).Select(s => s.Topic).Should().Equal("needs-you", "needs-you");
+        (await Devices()).Single(d => d.Endpoint == Endpoint("r1")).LastCheckedAt.Should().Be(now.AddMinutes(10));
+        sender.Sent.Where(s => s.Endpoint == Endpoint("old")).Should().ContainSingle();
     }
 
     [Fact]
