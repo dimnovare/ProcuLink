@@ -136,4 +136,8 @@ public record DeliveryResult(
     string? RemoteReference = null,
     string? RemoteEnvironment = null,
     byte[]? Receipt = null,
-    string? FailureKind = null);
+    string? FailureKind = null)
+{
+    /// <summary>What a person is told when a send that cannot be repeated safely may or may not have arrived.</summary>
+    public const string MayAlreadyBeSent = "This may already have been sent. Check with the recipient before sending again.";
+}

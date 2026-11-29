@@ -70,7 +70,7 @@ public class DeliverDocumentJob(
         else if (reclaimed && (dispatcher.ResendSafety == ResendSafety.Unsafe || DeliveryRepair.CannotRepairItsOwnFile(config!)))
             deadLetter = destination.Protocol == DeliveryProtocolConstants.Ksef
                 ? "KSeF may have received the invoice, but we couldn't confirm the result. Check it in Aplikacja Podatnika KSeF before sending again; sending again may issue it twice."
-                : "This may already have been sent. Check with the recipient before sending again.";
+                : DeliveryResult.MayAlreadyBeSent;
         else
             try { credentials = destinations.DecryptCredentials(destination); }
             catch (CredentialUnbindableException) { deadLetter = "Destination credentials could not be decrypted."; }

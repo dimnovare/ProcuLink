@@ -14,6 +14,7 @@ public static class DocumentChecks
     public const string LowConfidence = "low_confidence";
     public const string NotOnPage = "not_on_page";
     public const string Duplicate = "duplicate";
+    public const string DuplicateMessage = "A document with this number was already received.";
     public const string NewSender = "new_sender";
     public const string TextTruncated = "text_truncated";
     public const string ArithmeticMismatch = "arithmetic_mismatch";
@@ -54,7 +55,7 @@ public static class DocumentChecks
             Fail(ArithmeticMismatch, read.Fields.FirstOrDefault(f => f.Meaning == FieldMeanings.TotalGross)?.Key, "An amount is too large to check.");
         }
 
-        if (duplicate) Fail(Duplicate, null, "A document with this number was already received.");
+        if (duplicate) Fail(Duplicate, null, DuplicateMessage);
         // The same hold as a new address, so it blocks an automatic send and alerts the same way.
         if (unconfirmedFrom is not null) Fail(NewSender, null, $"We couldn't confirm this email really came from {unconfirmedFrom}. Check it before sending.");
         else if (newSender) Fail(NewSender, null, "First document from this email address. Check it before sending.");

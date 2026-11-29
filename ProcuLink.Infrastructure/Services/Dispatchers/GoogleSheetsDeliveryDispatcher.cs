@@ -87,9 +87,22 @@ public sealed class GoogleSheetsDeliveryDispatcher(
             {
                 ["values"] = new JsonArray(rows.Select(r => (JsonNode)new JsonArray(r.Select(Cell).ToArray())).ToArray()),
             };
-            using var append = await SendAsync(client, token.Token!, HttpMethod.Post,
-                $"{Api}/{id}/values/{range}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS",
-                new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"), deadline.Token);
+            HttpResponseMessage sent;
+            try
+            {
+                sent = await SendAsync(client, token.Token!, HttpMethod.Post,
+                    $"{Api}/{id}/values/{range}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS",
+                    new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"), deadline.Token);
+            }
+            // A connection that never opened reached nothing, so it stays retryable (the catch below). Anything else, a timeout or a
+            // connection dropped after the rows went, may have appended them, and a retry would append them again: a person decides.
+            catch (Exception ex) when (ex is not HttpRequestException { InnerException: System.Net.Sockets.SocketException }
+                && (ex is not OperationCanceledException || !ct.IsCancellationRequested))
+            {
+                logger.LogWarning("Google Sheets append outcome unknown ({Error})", ex.GetType().Name);
+                return Permanent(DeliveryResult.MayAlreadyBeSent);
+            }
+            using var append = sent;
             return append.IsSuccessStatusCode
                 ? new DeliveryResult(true, null, (int)append.StatusCode)
                 : await Refused(append, tab, deadline.Token);

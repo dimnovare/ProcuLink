@@ -79,6 +79,62 @@ public sealed class DocumentSenderClaimPostgresTests(PostgresContainerFixture po
     }
 
     [DockerRequiredFact]
+    public async Task Two_copies_of_one_number_sent_automatically_at_once_send_exactly_one_and_hold_the_other_for_a_person()
+    {
+        var cs = await postgres.CreateDatabaseAsync("proculink_senddup");
+        ProcuLinkDbContext NewDb() => new(new DbContextOptionsBuilder<ProcuLinkDbContext>().UseNpgsql(cs, n => n.CommandTimeout(180)).Options);
+        var now = DateTime.UtcNow;
+        var org = Guid.NewGuid();
+        var flow = new Flow { Id = Guid.NewGuid(), OrgId = org, Name = "Invoices", Automation = FlowAutomation.Auto, CreatedAt = now, UpdatedAt = now };
+        var template = new OutputNodeTemplate
+        {
+            Format = OutputFormat.Csv, CsvDialect = new CsvDialect { LineEnding = "\n" },
+            Root = OutputNode.Obj("root", OutputNode.FieldOf("No", new OutputFieldRule { OutputPath = "No", CanonicalField = "invoice_no" })),
+        };
+        // Each read before the other was saved, so neither was marked a repeat: both are ready and both are queued to send.
+        FlowDocument Doc(DateTime created) => new()
+        {
+            Id = Guid.NewGuid(), OrgId = org, FlowId = flow.Id, FileName = "a.pdf", ContentType = "application/pdf", SourceFileKey = "k",
+            Sha256 = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"), Status = DocumentStatus.Ready, CreatedAt = created, UpdatedAt = now,
+            DedupKey = "INV-7",
+            ReadJson = DocumentJson.Serialize(new ReadResult("Invoice",
+                [new ReadField("invoice_no", "Invoice number", "INV-7", FieldTypes.Text, null, 1, null, false, true, false)], [])),
+        };
+        var docs = new[] { Doc(now.AddSeconds(-1)), Doc(now) };
+        await using (var seed = NewDb())
+        {
+            seed.Organisations.Add(new Organisation { Id = org, Name = "Test Org A", Slug = "acme-" + org.ToString("N") });
+            seed.Flows.Add(flow);
+            seed.FlowDocuments.AddRange(docs);
+            seed.Set<FlowOutput>().Add(new FlowOutput
+            {
+                Id = Guid.NewGuid(), OrgId = org, FlowId = flow.Id, Name = "Accounting CSV", Format = FlowOutputFormats.Csv,
+                TemplateJson = DocumentJson.Serialize(template), CreatedAt = now, UpdatedAt = now,
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        var billing = new Mock<IBillingService>();
+        billing.Setup(b => b.CanSendDocumentsAsync(org, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        async Task<SendOutcome> SendAsync(Guid id)
+        {
+            await using var db = NewDb();
+            var sender = new DocumentSender(db, billing.Object, Mock.Of<IFileStorageService>(), Mock.Of<IBackgroundJobClient>(), Microsoft.Extensions.Logging.Abstractions.NullLogger<DocumentSender>.Instance, new DocumentEngineGate(Microsoft.Extensions.Options.Options.Create(new DocumentEngineOptions())), new FakeAnalyticsService());
+            return await sender.SendAsync(await db.FlowDocuments.SingleAsync(d => d.Id == id), SendMode.Automatic, null, CancellationToken.None);
+        }
+
+        var outcomes = await Task.WhenAll(docs.Select(d => Task.Run(() => SendAsync(d.Id))));
+
+        outcomes.Count(o => o.Ok).Should().Be(1);
+        outcomes.Single(o => !o.Ok).Error.Should().Be(DocumentChecks.Duplicate);
+        await using var check = NewDb();
+        var rows = await check.FlowDocuments.Where(d => d.FlowId == flow.Id).ToListAsync();
+        rows.Count(d => d.Status is DocumentStatus.Sending or DocumentStatus.Sent).Should().Be(1);
+        var held = rows.Single(d => d.Status == DocumentStatus.NeedsReview);
+        DocumentSender.HeldForPerson(held).Should().Be(DocumentChecks.Duplicate);
+    }
+
+    [DockerRequiredFact]
     public async Task Two_sends_carry_different_interchange_control_numbers_in_x12_and_edifact()
     {
         var cs = await postgres.CreateDatabaseAsync("proculink_sendcontrol");
