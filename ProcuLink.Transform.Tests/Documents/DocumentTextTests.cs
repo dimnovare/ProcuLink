@@ -119,4 +119,13 @@ public class DocumentTextTests
         r.Spans.Should().ContainSingle(s => s.Address == "json:/po" && s.Text == "PO-9");
         r.Text.Should().Contain("/po").And.Contain("PO-9");
     }
+    [Fact]
+    public async Task Xml_nested_far_past_the_depth_limit_is_unreadable_and_does_not_overflow_the_stack()
+    {
+        const int depth = 200_000;
+        var xml = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("<a>", depth)) + "x" + string.Concat(Enumerable.Repeat("</a>", depth)));
+
+        await FluentActions.Awaiting(() => DocumentText.ReadAsync("deep.xml", xml, Tokenizer, default))
+            .Should().ThrowAsync<InvalidDataException>().WithMessage("The file has no readable text.");
+    }
 }

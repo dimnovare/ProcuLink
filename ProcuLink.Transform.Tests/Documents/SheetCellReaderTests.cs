@@ -34,4 +34,23 @@ public class SheetCellReaderTests
         var far = Enumerable.Range(1, 200).Select(r => new SheetCell(r, 16384, "x")).ToList();
         SheetCellReader.ToText(far, 1000).Length.Should().BeLessThan(1000 + 16384 * 3 + 2);
     }
+    [Fact]
+    public void Xlsx_with_a_part_that_unpacks_past_the_limit_is_refused_without_inflating_it()
+    {
+        var ms = new MemoryStream();
+        using (var book = new XLWorkbook()) { book.AddWorksheet("S").Cell(1, 1).Value = "a"; book.SaveAs(ms); }
+        using (var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Update, leaveOpen: true))
+        using (var part = zip.CreateEntry("xl/media/filler.bin").Open())
+        {
+            var chunk = new byte[1024 * 1024];
+            for (var i = 0; i <= XlsxCompressionFallback.MaxEntryBytes / chunk.Length; i++) part.Write(chunk);
+        }
+        var bytes = ms.ToArray();
+        bytes.Length.Should().BeLessThan(1024 * 1024);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        FluentActions.Invoking(() => SheetCellReader.Read(new MemoryStream(bytes), ".xlsx"))
+            .Should().Throw<InvalidDataException>().WithMessage("*read limit*");
+        (GC.GetAllocatedBytesForCurrentThread() - before).Should().BeLessThan(16 * 1024 * 1024);
+    }
 }
