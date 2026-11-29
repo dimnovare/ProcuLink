@@ -2,6 +2,7 @@ using System.Text;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using ProcuLink.Api.Auth;
 using ProcuLink.Api.Helpers;
@@ -34,7 +35,7 @@ public sealed record TestOutputRequest(string Format, string? TableKey, Guid Des
 
 [Authorize]
 [ApiController]
-public sealed class FlowOutputsController(ProcuLinkDbContext db, ICurrentTenantService tenant, DocumentEngineGate gate, FlowDestinationService destinations) : ControllerBase
+public sealed class FlowOutputsController(ProcuLinkDbContext db, ICurrentTenantService tenant, DocumentEngineGate gate, FlowDestinationService destinations, IBillingService billing) : ControllerBase
 {
     private IActionResult? Refuse() =>
         gate.IsEnabled(tenant.OrganisationId) ? null : StatusCode(403, new { error = "document_engine_not_enabled" });
@@ -330,10 +331,12 @@ public sealed class FlowOutputsController(ProcuLinkDbContext db, ICurrentTenantS
     /// <summary>Renders the document through a draft output (not saved, no logo) and sends it to one of the org's destinations, marked as a test.</summary>
     [HttpPost("api/documents/{documentId:guid}/outputs/test")]
     [RequireOrgAdmin]
+    [EnableRateLimiting("destination-test")]
     public async Task<IActionResult> TestDraft(Guid documentId, [FromBody] TestOutputRequest request, CancellationToken ct)
     {
         if (Refuse() is { } refused) return refused;
         var orgId = tenant.OrganisationId;
+        if (!await billing.CanSendDocumentsAsync(orgId, ct)) return Conflict(new { error = "processing_paused" });
         var doc = await db.FlowDocuments.AsNoTracking().FirstOrDefaultAsync(d => d.OrgId == orgId && d.Id == documentId, ct);
         if (doc is null) return NotFound(new { error = "document_not_found" });
         var read = DocumentJson.Deserialize<ReadResult>(doc.ReadJson);

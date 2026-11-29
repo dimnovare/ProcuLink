@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using ProcuLink.Api.Auth;
 using ProcuLink.Api.Services.Documents;
@@ -14,7 +15,7 @@ namespace ProcuLink.Api.Controllers;
 [ApiController]
 [Route("api/destinations")]
 public sealed class DestinationsController(
-    ProcuLinkDbContext db, ICurrentTenantService tenant, DocumentEngineGate gate, FlowDestinationService destinations) : ControllerBase
+    ProcuLinkDbContext db, ICurrentTenantService tenant, DocumentEngineGate gate, FlowDestinationService destinations, IBillingService billing) : ControllerBase
 {
     private IActionResult? Refuse() =>
         gate.IsEnabled(tenant.OrganisationId) ? null : StatusCode(403, new { error = "document_engine_not_enabled" });
@@ -96,11 +97,14 @@ public sealed class DestinationsController(
         };
     }
 
+    /// <summary>A real send at our cost: refused while the workspace cannot send documents, and rate-limited per workspace.</summary>
     [HttpPost("{id:guid}/test")]
     [RequireOrgAdmin]
+    [EnableRateLimiting("destination-test")]
     public async Task<IActionResult> Test(Guid id, CancellationToken ct)
     {
         if (Refuse() is { } refused) return refused;
+        if (!await billing.CanSendDocumentsAsync(tenant.OrganisationId, ct)) return Conflict(new { error = "processing_paused" });
         var result = await destinations.TestAsync(tenant.OrganisationId, id, ct, by: tenant.ClerkUserId);
         return result is null
             ? NotFoundBody()
