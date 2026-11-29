@@ -10,14 +10,23 @@ public sealed record PdfWords(int PageCount, IReadOnlyList<PageWord> Words, stri
 /// <summary>Words of a PDF with page boxes normalised to 0..1, origin top-left (PdfPig is bottom-left, in points).</summary>
 public static class PdfWordExtractor
 {
-    public static PdfWords Extract(byte[] pdfBytes)
+    /// <summary>The page count from the document's page tree; no page is parsed. Throws when the PDF cannot be opened.</summary>
+    public static int CountPages(byte[] pdfBytes)
+    {
+        using var document = PdfDocument.Open(pdfBytes);
+        return document.NumberOfPages;
+    }
+
+    /// <summary>Pages past <paramref name="maxPages"/> are never read, so they cost nothing; <see cref="PdfWords.PageCount"/> is still the whole count.</summary>
+    public static PdfWords Extract(byte[] pdfBytes, int maxPages = ReadLimits.MaxPages)
     {
         using var document = PdfDocument.Open(pdfBytes);
         var words = new List<PageWord>();
         var pageTexts = new List<string>();
 
-        foreach (var page in document.GetPages())
+        for (var n = 1; n <= Math.Min(document.NumberOfPages, maxPages); n++)
         {
+            var page = document.GetPage(n);
             // One line grouping per page feeds both Words and Text, so the two share a reading order.
             var lines = page.GetWords()
                 .GroupBy(w => Math.Round(w.BoundingBox.Bottom / 4.0) * 4.0)
