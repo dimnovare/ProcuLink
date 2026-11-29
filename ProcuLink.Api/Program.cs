@@ -168,11 +168,14 @@ if (!string.IsNullOrWhiteSpace(builder.Configuration["DataProtection:EncryptionK
 // ── Authentication — Clerk JWT Bearer + API Key ───────────────────────────
 // Authorized parties (Clerk `azp`) = this app's frontend origin(s), same source as CORS below.
 // Binds session tokens to this application (see ClerkTokenValidation / OnTokenValidated).
-var authorizedParties = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+// The localhost dev origins are accepted only in Development; any other host names its
+// origins through Frontend:Url.
+var authorizedParties = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+if (builder.Environment.IsDevelopment())
 {
-    "http://localhost:3000",   // Next.js default dev port
-    "http://localhost:8082",   // ProcuLink frontend dev port
-};
+    authorizedParties.Add("http://localhost:3000");   // Next.js default dev port
+    authorizedParties.Add("http://localhost:8082");   // ProcuLink frontend dev port
+}
 foreach (var origin in (builder.Configuration["Frontend:Url"] ?? string.Empty)
              .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
     authorizedParties.Add(origin);

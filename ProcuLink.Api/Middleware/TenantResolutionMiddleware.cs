@@ -49,7 +49,7 @@ public sealed class TenantResolutionMiddleware
     /// cannot be scoped to one.
     /// </summary>
     internal const string BootstrapReason =
-        "tenant resolution: looks up (and, on first login, adopts or provisions) the Organisation " +
+        "tenant resolution: looks up (and, on first login, provisions) the Organisation " +
         "row for a Clerk key. This is the query that discovers which organisation the request " +
         "belongs to, so it necessarily runs before any tenant is known.";
 
@@ -223,14 +223,14 @@ public sealed class TenantResolutionMiddleware
                 var existingId = await ResolveOrgIdByClerkKeyAsync(db, clerkOrgId, context.RequestAborted);
                 if (existingId is { } id)
                 {
-                    // (1a) Already provisioned/adopted → resolve.
+                    // (1a) Already provisioned → resolve.
                     context.Items[CurrentTenantService.Items.OrganisationId] = id;
                     StampRole(context, ClerkOrgRole.FromClaims(context.User));
                 }
                 else
                 {
-                    // (1b) Not found → adopt-or-provision.
-                    await AdoptOrProvisionAsync(context, db, analytics, clerkOrgId, orgSlug, sub);
+                    // (1b) Not found → provision a new workspace.
+                    await ProvisionAsync(context, db, analytics, clerkOrgId, orgSlug, sub);
                 }
             }
             else if (!string.IsNullOrEmpty(sub))
@@ -329,79 +329,18 @@ public sealed class TenantResolutionMiddleware
     }
 
     /// <summary>
-    /// A real Clerk org id (org_…) with no matching row yet. Two paths:
-    ///   ADOPT — if the CURRENTLY authenticated user already owns a legacy personal
-    ///   tenant (ClerkOrgId == their own sub), re-key THAT row to the new org_ id
-    ///   (same row Id, data, plan, Stripe, slug). This is the production cutover:
-    ///   every legacy org is sub-keyed, so a user's first login under a real Clerk
-    ///   org adopts their existing data instead of stranding it. Not throttled — it
-    ///   only re-keys the user's OWN existing row (not trial-farming).
+    /// A real Clerk org id (org_…) with no matching row yet: mint a fresh pilot trial org via the
+    /// throttled path (org_created).
     ///
-    ///   PROVISION — otherwise mint a fresh pilot trial org via the existing throttled
-    ///   path (org_created).
-    ///
-    /// SECURITY: adopt re-keys ONLY the row whose ClerkOrgId == sub of the validated
-    /// JWT. A user can therefore only adopt their OWN personal tenant; there is no way
-    /// to attach to another tenant by any other field.
+    /// <para>A row keyed by the caller's own user id is never re-keyed into the organisation here.
+    /// Joining an organisation proves nothing about who created or runs it, so moving the joiner's
+    /// workspace into it would hand that workspace to whoever does.</para>
     /// </summary>
-    private async Task AdoptOrProvisionAsync(
+    private async Task ProvisionAsync(
         HttpContext context, ProcuLinkDbContext db, IAnalyticsService analytics,
         string clerkOrgId, string? orgSlug, string? sub)
     {
         var ct = context.RequestAborted;
-
-        // ADOPT: load the authenticated user's OWN legacy personal tenant as a TRACKED
-        // entity (NOT AsNoTracking — we are about to mutate + SaveChanges) and re-key it.
-        if (!string.IsNullOrEmpty(sub))
-        {
-            var personal = await db.Organisations
-                .FirstOrDefaultAsync(o => o.ClerkOrgId == sub, ct);
-            if (personal is not null)
-            {
-                personal.ClerkOrgId = clerkOrgId;
-                try
-                {
-                    await WithTransientRetryAsync(() => db.SaveChangesAsync(ct), ct);
-                }
-                catch (DbUpdateException ex) when (IsUniqueViolation(ex))
-                {
-                    // Race: the new org_ row was created concurrently (unique index on
-                    // clerk_org_id). Drop our re-key attempt and resolve the winner.
-                    db.Entry(personal).State = EntityState.Detached;
-                    var winnerId = await ResolveOrgIdByClerkKeyAsync(db, clerkOrgId, ct);
-                    if (winnerId is { } wid)
-                    {
-                        context.Items[CurrentTenantService.Items.OrganisationId] = wid;
-                        StampRole(context, ClerkOrgRole.FromClaims(context.User));
-                    }
-                    return;
-                }
-
-                _logger.LogInformation(
-                    "Adopted legacy personal tenant (Sub={Sub}) into Clerk org {ClerkOrgId} (OrgId={OrgId}).",
-                    sub, clerkOrgId, personal.Id);
-
-                await analytics.CaptureAsync(
-                    organisationId: personal.Id,
-                    userId: sub,
-                    eventName: "org_adopted",
-                    properties: new Dictionary<string, object?>
-                    {
-                        ["from"] = "personal_workspace",
-                    },
-                    ct: ct);
-
-                context.Items[CurrentTenantService.Items.OrganisationId] = personal.Id;
-
-                // The adopting user re-keyed their OWN personal tenant into a real Clerk org, so
-                // from here on the org's roles are Clerk's to state. Read the claim rather than
-                // carrying the personal tenant's implicit ownership forward: they created the org
-                // and Clerk makes a creator org:admin, so the claim says the same thing — and if it
-                // ever does not, the claim is the answer that stays true after they add members.
-                StampRole(context, ClerkOrgRole.FromClaims(context.User));
-                return;
-            }
-        }
 
         // An erased workspace stays erased: its Clerk org may outlive the erase, and a member signing
         // back in must not mint an empty replacement. InvokeAsync stops the request on this 403.
