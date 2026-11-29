@@ -71,4 +71,12 @@ public class OutputSampleTests
         OutputSample.Infer("a.json", Encoding.UTF8.GetBytes("5")).Should().BeNull();
         OutputSample.Infer("a.xml", Encoding.UTF8.GetBytes("<!DOCTYPE o [<!ENTITY x \"y\">]><o>&x;</o>")).Should().BeNull();
     }
+
+    [Fact]
+    public void An_xml_sample_nested_far_past_the_depth_limit_is_unreadable_and_does_not_overflow_the_stack()
+    {
+        const int depth = 200_000;
+        var xml = string.Concat(Enumerable.Repeat("<a>", depth)) + "x" + string.Concat(Enumerable.Repeat("</a>", depth));
+        OutputSample.Infer("deep.xml", Encoding.UTF8.GetBytes(xml)).Should().BeNull();
+    }
 }
