@@ -12,26 +12,15 @@ using Xunit;
 namespace ProcuLink.Api.Tests.Middleware;
 
 /// <summary>
-/// adopt-on-create + softened-resolve. The production base is 100% legacy
-/// "sub-keyed" orgs (clerk_org_id = a Clerk user id "user_…"). A hard cutover
-/// that only resolves real "org_…" ids would lock out every existing customer.
-///
-/// New behaviour:
+/// Org resolution for real org_ ids and the softened resolve for user-id-keyed ("user_…") rows:
 ///   - real org_ present and a matching org exists → resolve it.
-///   - real org_ present, NO match, but the authenticated user's OWN legacy
-///     personal tenant (ClerkOrgId == sub) exists → ADOPT: re-key that row to
-///     the new org_ id (same row, data, plan, slug). Emit org_adopted, NOT
-///     org_created.
-///   - real org_ present, no match, no personal tenant for this sub → PROVISION
-///     a fresh org (existing throttle + org_created path).
+///   - real org_ present, NO match → PROVISION a fresh org (throttle + org_created path). A row
+///     keyed by the caller's own user id is NEVER re-keyed into the organisation: joining an
+///     organisation proves nothing about who runs it.
 ///   - NO org_ but sub present and a legacy org with ClerkOrgId == sub exists →
 ///     softened RESOLVE (no lockout for users still in the transition window).
 ///   - NO org_, sub present, no legacy org → fail closed (NEVER mint a new
 ///     sub-keyed tenant).
-///
-/// Security invariant: ADOPT may only re-key the org whose ClerkOrgId == sub of
-/// the CURRENTLY authenticated user — a user can only adopt their OWN personal
-/// tenant, never another user's row.
 /// </summary>
 public class TenantResolutionMiddlewareAdoptTests
 {
@@ -76,18 +65,19 @@ public class TenantResolutionMiddlewareAdoptTests
         };
     }
 
-    // 1. ADOPT: legacy personal tenant (ClerkOrgId == sub) is re-keyed to the new org_.
+    // 1. NO ADOPT: the caller's OWN user-id-keyed row is never re-keyed into an organisation.
+    //    Joining an organisation must not hand the joiner's workspace to it; a new one is made.
     [Fact]
-    public async Task InvokeAsync_NewOrg_WithMatchingPersonalTenant_AdoptsAndRekeys()
+    public async Task InvokeAsync_NewOrg_CallersOwnSubKeyedRow_LeftUntouched_ProvisionsFresh()
     {
         var options = NewOptions();
-        var legacy = SeedOrg("user_U", "PersonalWorkspace");
+        var personal = SeedOrg("user_U", "PersonalWorkspace");
         await using (var seed = NewDb(options))
         {
-            seed.Organisations.Add(legacy);
+            seed.Organisations.Add(personal);
             await seed.SaveChangesAsync();
         }
-        var legacyId = legacy.Id;
+        var personalId = personal.Id;
 
         var analytics = new FakeAnalyticsService();
         var ctx = WithClaims(
@@ -102,22 +92,15 @@ public class TenantResolutionMiddlewareAdoptTests
 
         await using var db = NewDb(options);
 
-        // No new row — the SAME row was re-keyed.
-        Assert.Equal(1, await db.Organisations.CountAsync());
-        var adopted = await db.Organisations.AsNoTracking()
-            .SingleAsync(o => o.Id == legacyId);
-        Assert.Equal("org_NEW", adopted.ClerkOrgId);
+        var still = await db.Organisations.AsNoTracking().SingleAsync(o => o.Id == personalId);
+        Assert.Equal("user_U", still.ClerkOrgId);
+        Assert.Equal("operations", still.Plan);
 
-        // Items resolves to that same row.
-        Assert.True(ctx.Items.ContainsKey(CurrentTenantService.Items.OrganisationId));
-        Assert.Equal(legacyId, (Guid)ctx.Items[CurrentTenantService.Items.OrganisationId]!);
-
-        // org_adopted (NOT org_created).
-        var ev = Assert.Single(analytics.CapturedEvents);
-        Assert.Equal("org_adopted", ev.EventName);
-        Assert.Equal("user_U", ev.UserId);
-        Assert.Equal("personal_workspace", ev.Properties["from"]);
-        Assert.DoesNotContain(analytics.CapturedEvents, e => e.EventName == "org_created");
+        var fresh = await db.Organisations.AsNoTracking().SingleAsync(o => o.ClerkOrgId == "org_NEW");
+        Assert.NotEqual(personalId, fresh.Id);
+        Assert.Equal("pilot", fresh.Plan);
+        Assert.Equal(fresh.Id, (Guid)ctx.Items[CurrentTenantService.Items.OrganisationId]!);
+        Assert.Equal("org_created", Assert.Single(analytics.CapturedEvents).EventName);
     }
 
     // 2. PROVISION FRESH: real org_, no personal tenant for this sub.
@@ -148,7 +131,7 @@ public class TenantResolutionMiddlewareAdoptTests
         Assert.Equal(created.Id, (Guid)ctx.Items[CurrentTenantService.Items.OrganisationId]!);
     }
 
-    // 3. EXISTING org_ resolves directly — no adopt, no provision, no analytics.
+    // 3. EXISTING org_ resolves directly — no provision, no analytics.
     [Fact]
     public async Task InvokeAsync_ExistingOrgId_Resolves_NoAdopt_NoAnalytics()
     {
