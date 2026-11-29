@@ -19,7 +19,7 @@ namespace ProcuLink.Api.Tests.Middleware;
 /// The .NET JsonWebTokenHandler (MapInboundClaims=false) materialises a JSON-object
 /// payload value as a single Claim whose type is "o" and whose .Value is the JSON
 /// STRING. These tests build that exact shape (new Claim("o", "{...}")) to prove the
-/// middleware parses o.id / o.slg and runs the SAME adopt / provision flow it runs
+/// middleware parses o.id / o.slg and runs the SAME resolve / provision flow it runs
 /// for the v1 org_id claim — without which org resolution was inert against real
 /// prod tokens (every prod org stuck legacy sub-keyed; new users fail closed).
 /// </summary>
@@ -70,46 +70,6 @@ public class TenantResolutionMiddlewareOClaimTests
     // a single claim of type "o" whose value is the JSON string.
     private static Claim OClaim(string id, string rol, string slg) =>
         new("o", $"{{\"id\":\"{id}\",\"rol\":\"{rol}\",\"slg\":\"{slg}\"}}");
-
-    // 1. v2 o claim + user has a legacy sub org → ADOPTS (re-keys the sub org), resolves.
-    [Fact]
-    public async Task InvokeAsync_OClaim_WithMatchingPersonalTenant_AdoptsAndRekeys()
-    {
-        var options = NewOptions();
-        var legacy = SeedOrg("user_U", "PersonalWorkspace");
-        await using (var seed = NewDb(options))
-        {
-            seed.Organisations.Add(legacy);
-            await seed.SaveChangesAsync();
-        }
-        var legacyId = legacy.Id;
-
-        var analytics = new FakeAnalyticsService();
-        var ctx = WithClaims(
-            OClaim("org_REAL", "admin", "acme"),
-            new Claim("sub", "user_U"));
-
-        await using (var requestDb = NewDb(options))
-        {
-            await NewMiddleware().InvokeAsync(ctx, requestDb, analytics, options);
-        }
-
-        await using var db = NewDb(options);
-
-        // No new row — the SAME row was re-keyed to the org_ id from o.id.
-        Assert.Equal(1, await db.Organisations.CountAsync());
-        var adopted = await db.Organisations.AsNoTracking()
-            .SingleAsync(o => o.Id == legacyId);
-        Assert.Equal("org_REAL", adopted.ClerkOrgId);
-
-        Assert.True(ctx.Items.ContainsKey(CurrentTenantService.Items.OrganisationId));
-        Assert.Equal(legacyId, (Guid)ctx.Items[CurrentTenantService.Items.OrganisationId]!);
-
-        var ev = Assert.Single(analytics.CapturedEvents);
-        Assert.Equal("org_adopted", ev.EventName);
-        Assert.Equal("user_U", ev.UserId);
-        Assert.DoesNotContain(analytics.CapturedEvents, e => e.EventName == "org_created");
-    }
 
     // 2. v2 o claim + no sub org → fresh-provisions an org_REAL org (org_created).
     [Fact]
