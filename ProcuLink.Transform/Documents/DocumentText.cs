@@ -18,7 +18,7 @@ public static class DocumentText
     // paragraph. Content controls and other containers are walked through. Of an AlternateContent, only the
     // first branch is read, since Word stores the same text box twice (DrawingML and a VML fallback).
     // Real documents nest a handful of levels; a crafted one could nest deep enough to overflow the stack.
-    private const int MaxDepth = 64;
+    internal const int MaxDepth = 64;
 
     private static void Blocks(OpenXmlElement e, List<string> lines, int depth = 0)
     {

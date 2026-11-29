@@ -25,13 +25,13 @@ namespace ProcuLink.Transform.Parsing;
 /// </summary>
 internal static class XlsxCompressionFallback
 {
-    // Declared-uncompressed backstop applied during the repack. These read the central
-    // directory's declared sizes (no decompression needed) so a hostile workbook cannot
-    // turn the repack itself into a decompression-bomb DoS. Generous enough that any real
-    // purchase-order / catalog workbook (a few MB) passes; the per-format zip-bomb guard
-    // re-runs on the repacked stream for the authoritative check.
-    private const long MaxEntryBytes = 128L * 1024 * 1024;   // 128 MB per part
-    private const long MaxTotalBytes = 512L * 1024 * 1024;   // 512 MB total
+    // Declared-uncompressed limits, checked from the zip directory (no decompression) before
+    // every open and again during the repack, so a hostile workbook cannot inflate into the
+    // process's memory. A 10 MB upload at 10:1 (the top of what real sheets compress to) is
+    // 100 MB; ClosedXML's model is many times its XML, so anything larger would not fit anyway.
+    // These are declared sizes; a part whose directory entry lies about its size is not re-checked here.
+    internal const long MaxEntryBytes = 100L * 1024 * 1024;   // 100 MB per part
+    internal const long MaxTotalBytes = 160L * 1024 * 1024;   // 160 MB total
 
     // The .NET BCL zip layer reports an unreadable compression method with one of two
     // messages, both starting with this stem:
@@ -104,6 +104,7 @@ internal static class XlsxCompressionFallback
             seekable = buffered;
         }
 
+        RefuseOversized(seekable);
         try
         {
             return new XLWorkbook(seekable);
@@ -115,6 +116,25 @@ internal static class XlsxCompressionFallback
                 return new XLWorkbook(repacked);
             throw; // not a repackable zip — surface the original (honest) failure
         }
+    }
+
+    /// <summary>
+    /// Throws <see cref="InvalidDataException"/> when the zip directory declares a part over
+    /// <see cref="MaxEntryBytes"/> or a total over <see cref="MaxTotalBytes"/>. Nothing is inflated.
+    /// A stream that is not a readable zip is left for ClosedXML to refuse as before.
+    /// </summary>
+    private static void RefuseOversized(Stream seekable)
+    {
+        long total = 0, largest = 0, start = seekable.Position;
+        try
+        {
+            using var zip = new System.IO.Compression.ZipArchive(seekable, System.IO.Compression.ZipArchiveMode.Read, leaveOpen: true);
+            foreach (var e in zip.Entries) { total += e.Length; largest = Math.Max(largest, e.Length); }
+        }
+        catch (InvalidDataException) { }
+        finally { seekable.Position = start; }
+        if (largest > MaxEntryBytes || total > MaxTotalBytes)
+            throw new InvalidDataException("The workbook unpacks to more than the read limit.");
     }
 
     /// <summary>

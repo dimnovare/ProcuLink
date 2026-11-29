@@ -4,6 +4,8 @@ using System.Xml.Linq;
 using ClosedXML.Excel;
 using CsvHelper;
 using CsvHelper.Configuration;
+using ProcuLink.Transform.Documents;
+using ProcuLink.Transform.Parsing;
 
 namespace ProcuLink.Transform.Tokenizing;
 
@@ -99,7 +101,7 @@ public sealed class SourceTokenizer : ISourceTokenizer
         try
         {
             using var ms       = new MemoryStream(bytes);
-            using var workbook = new XLWorkbook(ms);
+            using var workbook = XlsxCompressionFallback.OpenWorkbook(ms);
 
             var worksheet = workbook.Worksheets.FirstOrDefault();
             if (worksheet is null) return Array.Empty<SourceToken>();
@@ -364,12 +366,20 @@ public sealed class SourceTokenizer : ISourceTokenizer
         // - id   keeps the raw XPath (stable address) — UNCHANGED.
         // - label uses a short readable path of element local-names (prefix preserved),
         //   e.g. "cbc:ID" or "OrderRequestHeader@orderID".
-        WalkXmlElement(
-            doc.Root,
-            path:          "/" + XmlLocalName(doc.Root),
-            selfDisplay:   XmlReadableName(doc.Root),
-            parentDisplay: string.Empty,
-            tokens:        tokens);
+        try
+        {
+            WalkXmlElement(
+                doc.Root,
+                path:          "/" + XmlLocalName(doc.Root),
+                selfDisplay:   XmlReadableName(doc.Root),
+                parentDisplay: string.Empty,
+                tokens:        tokens);
+        }
+        catch (InvalidDataException)
+        {
+            // Nested past DocumentText.MaxDepth — treated like malformed XML.
+            return Array.Empty<SourceToken>();
+        }
         return tokens;
     }
 
@@ -382,8 +392,10 @@ public sealed class SourceTokenizer : ISourceTokenizer
     ///   labels a short parent context, e.g. <c>"Line[2] › ItemCode"</c>.
     /// </param>
     private static void WalkXmlElement(
-        XElement element, string path, string selfDisplay, string parentDisplay, List<SourceToken> tokens)
+        XElement element, string path, string selfDisplay, string parentDisplay, List<SourceToken> tokens, int depth = 0)
     {
+        // One frame per level: a crafted file nested deep enough would overflow the stack and end the process.
+        if (depth > DocumentText.MaxDepth) throw new InvalidDataException("The document nests too deeply.");
         // Readable name for this element: prefix-qualified local name, e.g. "cbc:ID".
         var selfLabel = XmlReadableName(element);
 
@@ -448,7 +460,7 @@ public sealed class SourceTokenizer : ISourceTokenizer
                     ? $"{XmlReadableName(child)}[{idx + 1}]"
                     : XmlReadableName(child);
 
-                WalkXmlElement(child, childPath, childDisplay, selfDisplay, tokens);
+                WalkXmlElement(child, childPath, childDisplay, selfDisplay, tokens, depth + 1);
             }
         }
     }
