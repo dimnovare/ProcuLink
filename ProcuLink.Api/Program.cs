@@ -347,8 +347,9 @@ builder.Services.AddRateLimiter(options =>
 
     // A destination test is a real send at our cost (an email goes from our domain). Per WORKSPACE, so more admins are not
     // more sends: plenty for a person pressing Test, useless for bulk mail. A bucket of 5 that refills one every 2 minutes:
-    // 5 at once, then about 30 an hour.
-    options.AddPolicy("destination-test", ctx => RateLimitPartition.GetTokenBucketLimiter(
+    // 5 at once, then about 30 an hour. Only an admin's request counts: the limiter runs before the admin gate, and a member
+    // (refused 403 there) must not spend the admins' tests.
+    options.AddPolicy("destination-test", ctx => !RequireOrgAdminAttribute.IsAdmin(ctx) ? RateLimitPartition.GetNoLimiter("destination-test:refused") : RateLimitPartition.GetTokenBucketLimiter(
         "destination-test:" + (ctx.Items[CurrentTenantService.Items.OrganisationId] is Guid org ? org.ToString() : PartitionKey(ctx)),
         _ => new TokenBucketRateLimiterOptions
         {
