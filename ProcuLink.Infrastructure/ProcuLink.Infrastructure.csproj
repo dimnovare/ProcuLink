@@ -51,6 +51,16 @@
          version <= 2025.1.0 is affected, so there is no smaller bump. This repo uses SftpClient
          only — grep for ScpClient returns nothing — so the flaw was never reachable here; the
          upgrade exists to clear the NU1903 audit warning that was riding on every restore. -->
+    <!-- System.Text.Json is NOT referenced by this project's own code at this version on purpose:
+         it is pinned here purely to lift the transitive floor. On 2026-12-10 and 2026-12-11 GitHub
+         published two HIGH advisories (GHSA-jhxf-6qff-p2jg, GHSA-mr7c-36pq-2g89, both .NET denial
+         of service) against System.Text.Json 10.0.0 - 10.0.15, first patched in 10.0.16. Several
+         parents pull the 10.x line (10.0.3 in this project's graph, 10.0.13 in the Api and Worker
+         graphs) and none had shipped a release binding 10.0.16 yet, so no parent upgrade clears it.
+         The floor is a MINIMUM, so 10.0.16 satisfies every parent. Pinned here because every
+         executable and test project references this one. Drop the pin once the parents bind
+         10.0.16 or later on their own. -->
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
     <PackageReference Include="SSH.NET" Version="2026.0.0" />
     <PackageReference Include="Hangfire.Core" Version="1.8.18" />
     <!-- Newtonsoft.Json is NOT used by this project's own code — it is pinned here purely to
