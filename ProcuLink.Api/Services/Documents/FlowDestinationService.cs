@@ -11,6 +11,7 @@ using ProcuLink.Core.Services.Microsoft;
 using ProcuLink.Core.Services.Security;
 using ProcuLink.Infrastructure;
 using ProcuLink.Infrastructure.Services;
+using ProcuLink.Infrastructure.Services.Dispatchers;
 using ProcuLink.Api.Services.Google;
 using ProcuLink.Infrastructure.Services.Security;
 using ProcuLink.Transform.Documents;
@@ -77,6 +78,12 @@ public sealed class FlowDestinationService(
         {
             throw new DestinationException("invalid_destination", ex.Message);
         }
+        if (protocol == DeliveryProtocolConstants.Email && EmailApiDeliveryDispatcher.RecipientCount(configJson) > EmailApiDeliveryDispatcher.MaxRecipients)
+            throw new DestinationException("invalid_destination", $"Use {EmailApiDeliveryDispatcher.MaxRecipients} email addresses or fewer.");
+        // A saved login goes only where it was typed for: a new address needs it typed again.
+        if (credentials is null && !string.IsNullOrEmpty(existing?.EncryptedCredentials) && LoginTarget.ContainsKey(protocol)
+            && (existing.Protocol != protocol || Target(protocol, configJson) != Target(protocol, existing.ConfigJson)))
+            throw new DestinationException("invalid_destination", "You changed the address. Enter the login again to save.");
 
         if (provider == LinkedAccountProviders.Google) await ValidateGoogleAsync(orgId, protocol, req.Config, ct);
         // Resolved before the entity is touched: the token store may save on this context.
@@ -305,6 +312,22 @@ public sealed class FlowDestinationService(
             Id = d.Id, SupplierId = d.Id, OrgId = d.OrgId, Protocol = d.Protocol, AutoDeliver = true,
             ConfigJson = json.ToJsonString(),
         };
+    }
+
+    /// <summary>The config keys that decide where each kind sends its login. S3 signs and never sends its secret; the rest have fixed hosts or no login.</summary>
+    private static readonly Dictionary<string, string[]> LoginTarget = new()
+    {
+        [DeliveryProtocolConstants.Http] = ["url"], [DeliveryProtocolConstants.Sftp] = ["host", "port"], [DeliveryProtocolConstants.Ftps] = ["host", "port"],
+    };
+
+    /// <summary>Every value of those keys, any case, sorted: a repeated key cannot hide a second address.</summary>
+    private static string Target(string protocol, string configJson)
+    {
+        using var doc = JsonDocument.Parse(configJson);
+        return string.Join('\n', doc.RootElement.EnumerateObject()
+            .Where(p => LoginTarget[protocol].Contains(p.Name, StringComparer.OrdinalIgnoreCase))
+            .Select(p => p.Name.ToLowerInvariant() + "=" + (p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString()?.Trim() : p.Value.GetRawText()))
+            .Order(StringComparer.Ordinal));
     }
 
     private static string? Text(JsonObject json, string key) =>

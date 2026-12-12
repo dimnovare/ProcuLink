@@ -33,9 +33,12 @@ public static class FileNameSanitiser
         // Collapse multiple consecutive underscores/dots left by substitutions
         while (name.Contains("__")) name = name.Replace("__", "_");
 
-        // Enforce a reasonable length cap
+        // Enforce a reasonable length cap, cutting the stem so the extension (and the type check on it) survives
         if (name.Length > MaxLength)
-            name = name[..MaxLength];
+        {
+            var ext = Path.GetExtension(name);
+            name = ext.Length < MaxLength ? name[..(MaxLength - ext.Length)] + ext : name[..MaxLength];
+        }
 
         return string.IsNullOrWhiteSpace(name) ? "upload" : name;
     }

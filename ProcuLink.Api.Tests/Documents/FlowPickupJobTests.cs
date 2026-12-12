@@ -61,12 +61,15 @@ public sealed class FlowPickupJobTests(PostgresContainerFixture postgres)
         public ProcuLinkDbContext NewDb() =>
             new(new DbContextOptionsBuilder<ProcuLinkDbContext>().UseNpgsql(ConnectionString, n => n.CommandTimeout(180)).Options);
 
-        public async Task RunAsync(IPickupSource? source = null)
+        public async Task RunAsync(IPickupSource? source = null, TimeSpan? budget = null)
         {
             await using var db = NewDb();
             var gate = new DocumentEngineGate(Options.Create(new DocumentEngineOptions { EnabledForAll = true }));
             var submitter = new DocumentIntakeService(db, new MemoryStorage(), new Mock<IBackgroundJobClient>().Object, gate, Billing.Object, NullLogger<DocumentIntakeService>.Instance);
-            var job = new FlowPickupJob(db, [source ?? Source.Object], Encryption, submitter, gate, Billing.Object, NullLogger<FlowPickupJob>.Instance);
+            var job = new FlowPickupJob(db, [source ?? Source.Object], Encryption, submitter, gate, Billing.Object, NullLogger<FlowPickupJob>.Instance)
+            {
+                RunBudget = budget ?? TimeSpan.FromMinutes(4),
+            };
             await job.ExecuteAsync(Org, IntakeId, CancellationToken.None);
         }
 
@@ -121,7 +124,7 @@ public sealed class FlowPickupJobTests(PostgresContainerFixture postgres)
         var h = await SeedAsync();
         var file = new RemoteFile("/in/orders.csv", 10, new DateTime(2026, 11, 7, 9, 0, 0, DateTimeKind.Utc));
         var sftp = new Mock<ISftpSession>();
-        sftp.Setup(s => s.ListFiles("/in")).Returns(() => [file]);
+        sftp.Setup(s => s.ListFiles("/in", It.IsAny<CancellationToken>())).Returns(() => [file]);
         sftp.Setup(s => s.OpenRead("/in/orders.csv")).Returns(() => new MemoryStream("a,b\r\n1,2\r\n"u8.ToArray()));
         var factory = new Mock<ISftpClientFactory>();
         factory.Setup(f => f.Connect(It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<SshHostKeyVerifier>()))
@@ -153,6 +156,21 @@ public sealed class FlowPickupJobTests(PostgresContainerFixture postgres)
         intake.LastStatus.Should().Be("failed");
         intake.LastMessage.Should().Be(removed);
         (await h.LedgerAsync()).Should().Be(0);
+    }
+
+    [DockerRequiredFact]
+    public async Task A_listing_that_never_ends_is_stopped_by_the_time_limit()
+    {
+        var h = await SeedAsync();
+        h.Session.Setup(s => s.ListAsync(It.IsAny<CancellationToken>()))
+            .Returns(async (CancellationToken ct) => { await Task.Delay(Timeout.Infinite, ct); return Array.Empty<PickupFile>(); });
+
+        await h.RunAsync(budget: TimeSpan.FromMilliseconds(200));
+
+        var intake = await h.IntakeAsync();
+        intake.LastStatus.Should().Be("failed");
+        intake.LastMessage.Should().Be("Stopped after 4 minutes. Files not taken in yet are tried again in 5 minutes.");
+        intake.LastRunAt.Should().NotBeNull();
     }
 
     [DockerRequiredFact]
