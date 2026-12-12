@@ -24,6 +24,7 @@ public sealed class BillingController : ControllerBase
     private readonly ProcuLinkDbContext                 _db;
     private readonly IAiUsageTracker                    _aiUsage;
     private readonly DocumentEngineGate                 _engine;
+    private readonly Stripe.IStripeClient?              _stripeClient; // test seam; null in production
 
     public BillingController(
         IBillingService            billing,
@@ -32,7 +33,8 @@ public sealed class BillingController : ControllerBase
         ILogger<BillingController> logger,
         ProcuLinkDbContext         db,
         IAiUsageTracker            aiUsage,
-        DocumentEngineGate         engine)
+        DocumentEngineGate         engine,
+        Stripe.IStripeClient?      stripeClient = null)
     {
         _billing = billing;
         _tenant  = tenant;
@@ -41,6 +43,7 @@ public sealed class BillingController : ControllerBase
         _db      = db;
         _aiUsage = aiUsage;
         _engine   = engine;
+        _stripeClient = stripeClient;
     }
 
     /// <summary>
@@ -272,7 +275,7 @@ public sealed class BillingController : ControllerBase
 
     // ── Webhook event dispatcher ──────────────────────────────────────────
 
-    private async Task HandleStripeEventAsync(Stripe.Event e, CancellationToken ct)
+    internal async Task HandleStripeEventAsync(Stripe.Event e, CancellationToken ct)
     {
         switch (e.Type)
         {
@@ -281,9 +284,12 @@ public sealed class BillingController : ControllerBase
                 break;
 
             case "customer.subscription.updated":
-                // e.Created (Stripe's clock) is the event-ordering key: a stale updated event
-                // delivered out of order must not overwrite fresher state — see the handler.
-                await HandleSubscriptionUpdatedAsync(e.Data.Object as Stripe.Subscription, e.Created, ct);
+                // The payload is the subscription as it was when the event was made, so a late or
+                // replayed event would apply an old state. Apply the subscription as Stripe has it
+                // now: a failed read throws, the webhook answers 500 and Stripe retries.
+                if (e.Data.Object is Stripe.Subscription updated)
+                    await HandleSubscriptionUpdatedAsync(
+                        await Subscriptions().GetAsync(updated.Id, cancellationToken: ct), e.Created, ct);
                 break;
 
             case "customer.subscription.deleted":
@@ -322,19 +328,38 @@ public sealed class BillingController : ControllerBase
             return;
         }
 
-        var subscriptionStatus = string.IsNullOrWhiteSpace(session.SubscriptionId)
+        // The subscription as Stripe has it now, not as it was when the session completed: a late or
+        // replayed event for a subscription that has since ended must not put its plan back.
+        var subscription = string.IsNullOrWhiteSpace(session.SubscriptionId)
             ? null
-            : await GetSubscriptionStatusAsync(session.SubscriptionId, ct);
-        var priceId = string.IsNullOrWhiteSpace(session.SubscriptionId)
-            ? null
-            : await GetSubscriptionPriceIdAsync(session.SubscriptionId, ct);
+            : await Subscriptions().GetAsync(session.SubscriptionId, cancellationToken: ct);
+        if (subscription is not null && !StripeBillingService.IsRunning(subscription))
+        {
+            _logger.LogInformation("checkout.session.completed for org {OrgId} IGNORED: subscription {SubId} is {Status}.",
+                orgId, session.SubscriptionId, subscription.Status);
+            return;
+        }
+
+        // A second paid Checkout while the org's subscription still runs: keep the one we track and
+        // tell the operator, who refunds and cancels the second by hand. Nothing is cancelled here.
+        if (!string.IsNullOrEmpty(org.StripeSubscriptionId) && org.StripeSubscriptionId != session.SubscriptionId
+            && await IsRunningAsync(org.StripeSubscriptionId, ct))
+        {
+            _logger.LogCritical(
+                "Org {OrgId} paid a second subscription {NewSubId} (customer {CustomerId}, session {SessionId}) while " +
+                "{TrackedSubId} still runs. The tracked one is kept; refund and cancel the second by hand.",
+                orgId, session.SubscriptionId, session.CustomerId, session.Id, org.StripeSubscriptionId);
+            return;
+        }
+
+        var subscriptionStatus = subscription?.Status;
+        var priceId = subscription?.Items?.Data?.FirstOrDefault()?.Price?.Id;
         var mappedPlan = StripeBillingMapping.MapPriceIdToPlan(_config, priceId) ?? plan;
 
         var fromPlan = org.Plan; // capture before mutation for analytics
         org.Plan = mappedPlan;
-        org.AccountStatus = subscriptionStatus == "trialing"
-            ? AccountStatusConstants.Trialing
-            : AccountStatusConstants.Active;
+        // No subscription, or one still incomplete, stays Active as before.
+        org.AccountStatus = StripeBillingMapping.MapStatusToAccountStatus(subscriptionStatus, AccountStatusConstants.Active);
         org.StripeCustomerId = session.CustomerId;
         org.StripeSubscriptionId = session.SubscriptionId;
         org.StripePriceId = priceId;
@@ -361,6 +386,9 @@ public sealed class BillingController : ControllerBase
         var org = await _db.Organisations
             .FirstOrDefaultAsync(o => o.StripeCustomerId == sub.CustomerId, ct);
         if (org is null || IsOtherSubscription(org, sub.Id, "customer.subscription.updated")) return;
+        // An ended subscription is the deleted event's to apply. With none tracked, applying it here
+        // would put the ended plan back on the workspace.
+        if (org.StripeSubscriptionId is null && !StripeBillingService.IsRunning(sub)) return;
 
         // ── Event-ordering guard ─────────────────────────────────────────────
         // Stripe does not guarantee webhook delivery order. Ignore any updated event whose
@@ -422,6 +450,9 @@ public sealed class BillingController : ControllerBase
         if (org is null || IsOtherSubscription(org, sub.Id, "customer.subscription.deleted")) return;
 
         if (org.Plan == PlanConstants.Pilot && org.StripeSubscriptionId is null) return;
+
+        // Before the org changes, so a failure here (webhook 500, Stripe retries) is retried in full.
+        await InvoiceFinalYearlyOverageAsync(org.Id, sub, ct);
 
         var previousPlan = org.Plan; // capture before mutation for analytics
         org.Plan = PlanConstants.Pilot;
@@ -518,6 +549,32 @@ public sealed class BillingController : ControllerBase
                 "overage items (if any) will be created on the customer and sweep into the next invoice.",
                 org.Id, invoice.Id, invoice.Status);
 
+        await BillOverageWindowsAsync(org.Id, windows, attachToInvoiceId, ct);
+    }
+
+    /// <summary>
+    /// A yearly subscription's overage is billed at renewal, and one that has ended never renews: bill
+    /// the last period's overage now, with the same windows, meter and keys a renewal would use. Monthly
+    /// subscriptions keep their final month waived, as the Terms say.
+    /// </summary>
+    private async Task InvoiceFinalYearlyOverageAsync(Guid orgId, Stripe.Subscription sub, CancellationToken ct)
+    {
+        var item = sub.Items?.Data?.FirstOrDefault();
+        if (item?.Price?.Recurring?.Interval != "year" || item.CurrentPeriodStart == default) return;
+
+        var windows = SplitBillingPeriodIntoMonthlyWindows(
+            DateTime.SpecifyKind(item.CurrentPeriodStart, DateTimeKind.Utc),
+            DateTime.SpecifyKind(sub.EndedAt ?? DateTime.UtcNow, DateTimeKind.Utc));
+        var billed = await BillOverageWindowsAsync(orgId, windows, attachToInvoiceId: null, ct);
+        if (billed.Any(r => r.StripeItemId is not null))
+            await _billing.InvoicePendingOverageAsync(orgId, sub.Id, sub.DefaultPaymentMethodId, ct);
+    }
+
+    /// <summary>Bills each window's overage as one item keyed on the window start; returns each window's result.</summary>
+    private async Task<List<OverageBillingResult>> BillOverageWindowsAsync(
+        Guid orgId, IReadOnlyList<(DateTime Start, DateTime End)> windows, string? attachToInvoiceId, CancellationToken ct)
+    {
+        var results = new List<OverageBillingResult>();
         foreach (var (windowStart, windowEnd) in windows)
         {
             // Delivered-only meter (Billing:CountDeliveredOnly, default OFF): the flag and
@@ -528,7 +585,7 @@ public sealed class BillingController : ControllerBase
             // period-based idempotency keys below are intentionally UNCHANGED.
             // Each window is priced at the rate of the plan IT ran on (one item per window).
             var window = await _billing.ComputePeriodOverageOrdersAsync(
-                org.Id, windowStart, windowEnd, ct);
+                orgId, windowStart, windowEnd, ct);
             var overageOrders = window.Units;
             if (overageOrders <= 0) continue;
             var amountEur = overageOrders * window.RateEur;
@@ -537,19 +594,21 @@ public sealed class BillingController : ControllerBase
             // invoice id. The same period maps to the same key, so the unique
             // (org_id, billing_key) row blocks a second charge even if Stripe emits a new
             // invoice id for the same/overlapping period (e.g. a voided + re-issued draft).
-            var billingKey = BuildPeriodBillingKey(org.Id, windowStart);
+            var billingKey = BuildPeriodBillingKey(orgId, windowStart);
             // Draft invoice → attach overload (items land on THIS invoice);
             // otherwise the historical customer-sweep overload, byte-identical.
             var result = attachToInvoiceId is not null
                 ? await _billing.BillOverageForInvoiceAsync(
-                    org.Id, billingKey, overageOrders, amountEur, attachToInvoiceId, ct)
+                    orgId, billingKey, overageOrders, amountEur, attachToInvoiceId, ct)
                 : await _billing.BillOverageForInvoiceAsync(
-                    org.Id, billingKey, overageOrders, amountEur, ct);
+                    orgId, billingKey, overageOrders, amountEur, ct);
 
             _logger.LogInformation(
-                "invoice.created overage for org {OrgId}: {Orders} orders, period={Period}, alreadyBilled={Already}, item={Item}",
-                org.Id, result.OverageOrders, billingKey, result.AlreadyBilled, result.StripeItemId);
+                "Overage for org {OrgId}: {Orders} orders, period={Period}, alreadyBilled={Already}, item={Item}",
+                orgId, result.OverageOrders, billingKey, result.AlreadyBilled, result.StripeItemId);
+            results.Add(result);
         }
+        return results;
     }
 
     /// <summary>
@@ -610,18 +669,20 @@ public sealed class BillingController : ControllerBase
     internal static string BuildPeriodBillingKey(Guid orgId, DateTime periodStart) =>
         $"{orgId}:{DateTime.SpecifyKind(periodStart, DateTimeKind.Utc):O}";
 
-    private async Task<string?> GetSubscriptionPriceIdAsync(string subscriptionId, CancellationToken ct)
-    {
-        var service = new Stripe.SubscriptionService();
-        var subscription = await service.GetAsync(subscriptionId, cancellationToken: ct);
-        return subscription.Items.Data.FirstOrDefault()?.Price?.Id;
-    }
+    private Stripe.SubscriptionService Subscriptions() =>
+        _stripeClient is null ? new Stripe.SubscriptionService() : new Stripe.SubscriptionService(_stripeClient);
 
-    private async Task<string?> GetSubscriptionStatusAsync(string subscriptionId, CancellationToken ct)
+    /// <summary>Whether Stripe still runs this subscription; a subscription Stripe no longer has does not run.</summary>
+    private async Task<bool> IsRunningAsync(string subscriptionId, CancellationToken ct)
     {
-        var service = new Stripe.SubscriptionService();
-        var subscription = await service.GetAsync(subscriptionId, cancellationToken: ct);
-        return subscription.Status;
+        try
+        {
+            return StripeBillingService.IsRunning(await Subscriptions().GetAsync(subscriptionId, cancellationToken: ct));
+        }
+        catch (Stripe.StripeException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return false;
+        }
     }
 
     private static string NormalizeBillingInterval(string? billingInterval)

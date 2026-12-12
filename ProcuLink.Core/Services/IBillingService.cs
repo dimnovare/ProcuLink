@@ -136,6 +136,13 @@ public interface IBillingService
         string stripeInvoiceId,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// Puts the customer's pending overage items on one invoice now, charged to the card the ended
+    /// subscription used. A yearly subscription's overage is billed at renewal, and one that has
+    /// ended never renews. Keyed on the subscription id, so a replayed webhook issues no second invoice.
+    /// </summary>
+    Task InvoicePendingOverageAsync(Guid orgId, string subscriptionId, string? paymentMethodId, CancellationToken ct = default);
+
     /// True when Stripe reports a running subscription for this customer or subscription id, false when it reports none,
     /// null when it could not be asked (not configured, no ids, an error, or more than one page of subscriptions).
     /// A subscription id without a customer id answers true when that subscription runs, else null: the
