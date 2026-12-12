@@ -142,9 +142,9 @@ public class EmailApiDeliveryDispatcherTests
         fake.LastMessage.ReplyTo.Should().Be("buyer@proculink.eu");
     }
 
-    // 7. From defaults to client.DefaultFrom; custom fromAddress is honoured.
+    // 7. From is always client.DefaultFrom: a config's fromAddress, in any case, is never honoured.
     [Fact]
-    public async Task FromAddress_DefaultsToClientDefault_OrCustomWhenSet()
+    public async Task FromAddress_IsAlwaysTheClientDefault()
     {
         var fake = new FakeEmailApiClient { DefaultFrom = "platform@proculink.eu" };
         var dispatcher = MakeDispatcher(fake);
@@ -152,8 +152,8 @@ public class EmailApiDeliveryDispatcherTests
         await Dispatch(dispatcher, MakeConfig(new { toAddresses = "a@x.example" }));
         fake.LastMessage!.From.Should().Be("platform@proculink.eu");
 
-        await Dispatch(dispatcher, MakeConfig(new { toAddresses = "a@x.example", fromAddress = "x@x.example" }));
-        fake.LastMessage!.From.Should().Be("x@x.example");
+        await Dispatch(dispatcher, MakeConfigRaw("""{"toAddresses":"a@x.example","fromAddress":"Billing <security@proculink.eu>","FROMADDRESS":"x@x.example"}"""));
+        fake.LastMessage!.From.Should().Be("platform@proculink.eu");
     }
 
     // 8. A failed SendAsync result maps straight through to DeliveryResult (error + code preserved).

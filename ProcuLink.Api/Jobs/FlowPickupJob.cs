@@ -28,9 +28,13 @@ public class FlowPickupJob(
 {
     public const int MaxFilesPerRun = 50;
 
+    /// <summary>One run's time budget, under the 5-minute dispatch interval, so a slow or endless listing gives its Worker thread back.</summary>
+    internal TimeSpan RunBudget { get; init; } = TimeSpan.FromMinutes(4);
+
     [Queue("polling")]
     [AutomaticRetry(Attempts = 0)]
-    [PerOrgDistributedMutex(orgArgumentIndex: 0, timeoutSeconds: 300)]
+    // A short wait: a run queued while the workspace's previous one still goes ends at once; the next dispatch tries again.
+    [PerOrgDistributedMutex(orgArgumentIndex: 0, timeoutSeconds: 10)]
     public async Task ExecuteAsync(Guid organisationId, Guid intakeId, CancellationToken ct)
     {
         if (!gate.IsEnabled(organisationId)) return;
@@ -39,6 +43,7 @@ public class FlowPickupJob(
         var source = intake is null ? null : sources.FirstOrDefault(s => s.Kind == intake.Kind);
         if (intake is null || source is null) return;
 
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
             var limit = await billing.CheckOrderLimitAsync(organisationId, ct);
@@ -48,8 +53,14 @@ public class FlowPickupJob(
                 return;
             }
 
-            var (status, message) = await PickUpAsync(intake, source, ct);
+            deadline.CancelAfter(RunBudget);
+            var (status, message) = await PickUpAsync(intake, source, deadline.Token);
             Finish(intake, status, message);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // Files already taken stay taken; the rest are listed again on the next run.
+            Finish(intake, "failed", "Stopped after 4 minutes. Files not taken in yet are tried again in 5 minutes.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -146,7 +157,7 @@ public class FlowPickupJob(
     {
         using var session = await OpenAsync(intake, source, ct);
 
-        int taken = 0, skipped = 0, claimed = 0;
+        int taken = 0, skipped = 0, unopenable = 0, undownloadable = 0, claimed = 0;
         var files = (await Remote(() => session.ListAsync(ct))).Where(IsReadable(intake.OrgId)).ToList();
         var ledger = await LedgerAsync(intake, files, ct);
         foreach (var file in files)
@@ -171,6 +182,7 @@ public class FlowPickupJob(
 
             // A transient download or submit exception leaves the claim; it is retaken after 30 minutes.
             Guid documentId;
+            string? reason = null;
             try
             {
                 using var content = await Remote(() => session.DownloadAsync(file, IngressLimits.MaxFileBytes, ct));
@@ -190,12 +202,34 @@ public class FlowPickupJob(
 
                 documentId = result.Document?.Id ?? IntakeLedger.Refused;
                 if (result.Document is not null) taken++;
+                else { unopenable++; reason = result.Error; }
             }
             catch (CatalogFileTooLargeException)
             {
                 documentId = IntakeLedger.Refused;
                 skipped++;
+                reason = "file_too_large";
             }
+            catch (RemoteFailure ex)
+            {
+                // One file that lists but won't download must not end the run; its claim is retaken after 30 minutes.
+                logger.LogWarning(ex, "Pickup download failed for intake {IntakeId}", intake.Id);
+                undownloadable++;
+                continue;
+            }
+            catch (OperationCanceledException)
+            {
+                await IntakeLedger.ReleaseAsync(db, intake.OrgId, claim.Id, CancellationToken.None);
+                throw;
+            }
+
+            if (reason is not null)
+                db.AuditEvents.Add(new AuditEvent
+                {
+                    Id = Guid.NewGuid(), OrgId = intake.OrgId, EntityType = "FlowIntake", EntityId = intake.Id,
+                    Action = "flow_intake.file_refused", CreatedAt = DateTime.UtcNow,
+                    Payload = JsonSerializer.SerializeToDocument(new { fileName = file.FileName, reason }),
+                });
 
             await db.FlowIntakeItems.Where(i => i.OrgId == intake.OrgId && i.Id == claim.Id)
                 .ExecuteUpdateAsync(s => s.SetProperty(i => i.DocumentId, documentId), CancellationToken.None);
@@ -205,6 +239,8 @@ public class FlowPickupJob(
         var notes = await Remote(() => session.SettleAsync(ct)) ?? [];
         var message = taken > 0 ? $"Picked up {taken} new file(s)." : notes.Count > 0 ? "" : "No new files.";
         if (skipped > 0) message += $" Skipped {skipped} file(s) over {IngressLimits.MaxFileBytes / (1024 * 1024)} MB.";
+        if (unopenable > 0) message += $" Skipped {unopenable} file(s) that could not be opened.";
+        if (undownloadable > 0) message += $" Couldn't download {undownloadable} file(s). They are tried again in 30 minutes.";
         message = string.Join(" ", new[] { message }.Concat(notes).Where(m => m.Length > 0)).Trim();
         return ("ok", message);
     }

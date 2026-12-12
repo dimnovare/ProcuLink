@@ -33,6 +33,16 @@ public sealed class EmailApiDeliveryDispatcher : IDeliveryDispatcher
 
     public string Protocol => DeliveryProtocolConstants.Email;
 
+    /// <summary>The most addresses one email destination sends to. Mail goes from our domain, so it is never a mailing list.</summary>
+    public const int MaxRecipients = 10;
+
+    /// <summary>How many addresses <paramref name="configJson"/> sends to, read as a send reads it; 0 when it cannot be read.</summary>
+    public static int RecipientCount(string configJson)
+    {
+        try { return JsonSerializer.Deserialize<EmailDeliveryConfig>(configJson, JsonOpts) is { } cfg ? ParseRecipients(cfg.ToAddresses).Count : 0; }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return 0; }
+    }
+
     // Only a deterministic Message-ID is set. Receiving-MTA dedup on a caller-supplied
     // Message-ID is best-effort and rarely applied, so a re-send after an unknown outcome
     // most likely lands a duplicate email.
@@ -81,6 +91,9 @@ public sealed class EmailApiDeliveryDispatcher : IDeliveryDispatcher
         var recipients = ParseRecipients(cfg.ToAddresses);
         if (recipients.Count == 0)
             return new DeliveryResult(false, "Email delivery has no valid recipient addresses.");
+        // Also refused at save; checked here too so a config saved before the cap never sends wider.
+        if (recipients.Count > MaxRecipients)
+            return new DeliveryResult(false, $"This email destination has more than {MaxRecipients} addresses.");
 
         var fileNameWithoutExt = Path.GetFileNameWithoutExtension(fileName);
 
@@ -95,10 +108,9 @@ public sealed class EmailApiDeliveryDispatcher : IDeliveryDispatcher
         var bodyText = EmailMessageComposer.Body(
             isTestFire, cfg.BodyTemplate, fileNameWithoutExt, attachmentName);
 
-        // From defaults to the provider-verified platform sender. A custom fromAddress is honoured
-        // only if supplied (operator must have verified that domain with the provider, else the
-        // provider rejects the send — surfaced as a delivery_failed with the provider's reason).
-        var from = string.IsNullOrWhiteSpace(cfg.FromAddress) ? _email.DefaultFrom : cfg.FromAddress!;
+        // Always the platform's verified sender: a workspace's config never chooses the From of mail
+        // sent from our domain. Answers reach the workspace through Reply-To.
+        var from = _email.DefaultFrom;
 
         // A3 idempotency: a deterministic Message-ID (stable across a re-send of the same artifact)
         // lets a receiving MTA de-duplicate. Best-effort only — MTA dedup on a caller-supplied
@@ -178,7 +190,6 @@ public sealed class EmailApiDeliveryDispatcher : IDeliveryDispatcher
     {
         // Flexible: JSON array OR comma-separated string — deserialized as raw JsonElement.
         public JsonElement ToAddresses { get; init; }
-        public string? FromAddress { get; init; }
         public string? ReplyTo { get; init; }
         public string? SubjectTemplate { get; init; }
         public string? BodyTemplate { get; init; }

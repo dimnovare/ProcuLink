@@ -1,3 +1,4 @@
+using ProcuLink.Core.Documents;
 using FluentAssertions;
 using ProcuLink.Transform.Parsing;
 using QuestPDF.Fluent;
@@ -95,5 +96,39 @@ public class PdfWordExtractorTests
 
         result.Words.Select(w => w.Text).Should().Equal("für");
         result.Text.Should().Contain("für").And.NotContain("Ã");
+    }
+    [Fact]
+    public void Pages_past_the_read_limit_are_counted_but_never_parsed()
+    {
+        // The last page cannot be parsed (it uses a font it never declares), so a page count or
+        // extraction that touched it would throw.
+        var pages = ReadLimits.MaxPages + 1;
+        var pdf = HandWrittenPdf(pages, lastContent: "BT /F1 12 Tf (x) Tj ET");
+        FluentActions.Invoking(() => UglyToad.PdfPig.PdfDocument.Open(pdf).GetPage(pages)).Should().Throw<Exception>();
+
+        PdfWordExtractor.CountPages(pdf).Should().Be(pages);
+        var result = PdfWordExtractor.Extract(pdf);
+        result.PageCount.Should().Be(pages);
+        result.PageTexts.Should().HaveCount(ReadLimits.MaxPages);
+    }
+
+    private static byte[] HandWrittenPdf(int pages, string lastContent)
+    {
+        var objects = new List<string> { "<< /Type /Catalog /Pages 2 0 R >>",
+            $"<< /Type /Pages /Count {pages} /Kids [{string.Join(" ", Enumerable.Range(0, pages).Select(i => $"{3 + 2 * i} 0 R"))}] >>" };
+        for (var i = 0; i < pages; i++)
+        {
+            var content = i == pages - 1 ? lastContent : "";
+            objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents {4 + 2 * i} 0 R >>");
+            objects.Add($"<< /Length {content.Length} >>\nstream\n{content}\nendstream");
+        }
+        var sb = new System.Text.StringBuilder("%PDF-1.4\n");
+        var offsets = new List<int>();
+        for (var i = 0; i < objects.Count; i++) { offsets.Add(sb.Length); sb.Append($"{i + 1} 0 obj\n{objects[i]}\nendobj\n"); }
+        var xref = sb.Length;
+        sb.Append($"xref\n0 {objects.Count + 1}\n0000000000 65535 f\r\n");
+        foreach (var o in offsets) sb.Append($"{o:D10} 00000 n\r\n");
+        sb.Append($"trailer\n<< /Size {objects.Count + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF");
+        return System.Text.Encoding.ASCII.GetBytes(sb.ToString());
     }
 }

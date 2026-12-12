@@ -41,8 +41,10 @@ public static class OutputNodeTemplateInferrer
         return new OutputNodeTemplate { Format = format, Root = root };
     }
 
-    private static OutputNode NodeFromXml(XElement el, bool lineScope)
+    private static OutputNode NodeFromXml(XElement el, bool lineScope, int depth = 0)
     {
+        // One frame per level: a crafted sample nested deep enough would overflow the stack and end the process.
+        if (depth > ProcuLink.Transform.Documents.DocumentText.MaxDepth) throw new InvalidDataException("The document nests too deeply.");
         var (ns, prefix) = NsOf(el.Name, el);
 
         var attrs = el.Attributes()
@@ -74,7 +76,7 @@ public static class OutputNodeTemplateInferrer
             return new OutputNode
             {
                 Name = el.Name.LocalName, NodeType = OutputNodeType.Array, Namespace = ns, Prefix = prefix, Collection = "lines",
-                Children = new() { NodeFromXml(groups[0].First(), lineScope: true) },
+                Children = new() { NodeFromXml(groups[0].First(), lineScope: true, depth + 1) },
             };
         }
 
@@ -100,12 +102,12 @@ public static class OutputNodeTemplateInferrer
             if (ReferenceEquals(g, lineGroup))
                 // The single per-line group → UNWRAPPED array (empty name); item carries the namespace.
                 children.Add(new OutputNode { Name = "", NodeType = OutputNodeType.Array, Collection = "lines",
-                    Children = new() { NodeFromXml(g.First(), lineScope: true) } });
+                    Children = new() { NodeFromXml(g.First(), lineScope: true, depth + 1) } });
             else if (g.Count() > 1)
                 // Other repeated siblings → one node PER occurrence (header repeats, emitted as-is).
-                children.AddRange(g.Select(occ => NodeFromXml(occ, lineScope)));
+                children.AddRange(g.Select(occ => NodeFromXml(occ, lineScope, depth + 1)));
             else
-                children.Add(NodeFromXml(g.First(), lineScope));
+                children.Add(NodeFromXml(g.First(), lineScope, depth + 1));
         }
         return new OutputNode { Name = el.Name.LocalName, NodeType = OutputNodeType.Object, Namespace = ns, Prefix = prefix, Children = children };
     }

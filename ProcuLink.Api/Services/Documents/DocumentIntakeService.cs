@@ -138,7 +138,7 @@ public sealed class DocumentIntakeService(
 
     private static int CountPages(byte[] pdf)
     {
-        try { return PdfWordExtractor.Extract(pdf).PageCount; }
+        try { return PdfWordExtractor.CountPages(pdf); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             throw new DocumentRejectedException("unreadable_file");

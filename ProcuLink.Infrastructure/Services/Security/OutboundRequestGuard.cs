@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Sockets;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using ProcuLink.Core.Security;
 
 namespace ProcuLink.Infrastructure.Services.Security;
 
@@ -80,7 +81,7 @@ public sealed class OutboundRequestGuard
         {
             _logger.LogWarning(
                 "SSRF guard: DNS resolution failed for host '{Host}' in URL '{Url}': {Message}",
-                host, url, ex.Message);
+                host, TelemetryRedactor.SafeDestination(url), ex.Message);
             return GuardResult.NotFound($"DNS resolution failed for host '{host}': {ex.Message}");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -99,9 +100,9 @@ public sealed class OutboundRequestGuard
             {
                 _logger.LogWarning(
                     "SSRF guard blocked request to '{Url}': resolved IP {IP} is in a forbidden range.",
-                    url, ip);
-                return GuardResult.Block(
-                    $"Requests to internal/private addresses are not permitted (resolved {ip}).");
+                    TelemetryRedactor.SafeDestination(url), ip);
+                // The resolved address stays in the log: the answer goes back to the person who typed the name.
+                return GuardResult.Block("Requests to internal/private addresses are not permitted.");
             }
         }
 
@@ -154,8 +155,7 @@ public sealed class OutboundRequestGuard
                 _logger.LogWarning(
                     "SSRF guard blocked connection to '{Host}:{Port}': resolved IP {IP} is in a forbidden range.",
                     host, port, ip);
-                return GuardResult.Block(
-                    $"Connections to internal/private addresses are not permitted (resolved {ip}).");
+                return GuardResult.Block("Connections to internal/private addresses are not permitted.");
             }
         }
 
