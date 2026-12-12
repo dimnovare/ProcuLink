@@ -62,9 +62,14 @@ const POSTMARK_WEBHOOK_SOURCES = [
   "18.217.206.57",
 ];
 
-// The only path this Worker will proxy. Exact match — the Postmark webhook
-// URL must use exactly this path (it already does).
-const ALLOWED_PATH = "/api/inbound-email/postmark";
+// The only paths this Worker will proxy. Exact match — each Postmark webhook
+// URL must use exactly one of these: the inbound stream's webhook, and the
+// outbound stream's Bounce + Spam complaint webhook. The API demands the proxy
+// header on both, so a path missing here is a webhook that can never land.
+const ALLOWED_PATHS = new Set([
+  "/api/inbound-email/postmark",
+  "/api/inbound-email/postmark-bounce",
+]);
 
 // ── Best-effort rate limit (token bucket) ───────────────────────────────────
 //
@@ -178,8 +183,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    // 1. Only the webhook path exists on this front door.
-    if (url.pathname !== ALLOWED_PATH) {
+    // 1. Only the webhook paths exist on this front door.
+    if (!ALLOWED_PATHS.has(url.pathname)) {
       return deny(404, "not found");
     }
 
