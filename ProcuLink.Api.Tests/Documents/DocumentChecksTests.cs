@@ -28,7 +28,7 @@ public sealed class DocumentChecksTests
         SenderAuthentication.Postmark([]).Should().BeFalse();
 
         const string from = "bills@Example.test";
-        bool Mailbox(params string[] results) => SenderAuthentication.Mailbox(results.Select(v => ("Authentication-Results", v)), from);
+        bool Mailbox(params string[] results) => SenderAuthentication.Mailbox(results.Select(v => ("Authentication-Results", v)), from, "imap.example.test");
         Mailbox("mx.example.test; dkim=pass header.d=example.test; dmarc = pass (p=NONE) header.from=example.test").Should().BeTrue();
         Mailbox("mx.example.test; spf=softfail; dmarc=fail header.from=example.test").Should().BeFalse();
         // Free text that only looks like a pass: a comment, a quoted reason, another method's property.
@@ -39,6 +39,16 @@ public sealed class DocumentChecksTests
         Mailbox("mx.example.test; dmarc=pass header.from=other.test").Should().BeFalse();
         Mailbox("mx.example.test; dmarc=fail header.from=example.test", "mx.example.test; dmarc=pass header.from=example.test").Should().BeFalse();
         Mailbox().Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_mailbox_verdict_counts_only_from_a_server_that_stamps_its_own()
+    {
+        (string, string)[] pass = [("Authentication-Results", "mx.google.com; dmarc=pass (p=REJECT) header.from=example.test")];
+        // A host that may add no header of its own: the topmost one could be the sender's.
+        SenderAuthentication.Mailbox(pass, "bills@example.test", "mail.small-host.test").Should().BeFalse();
+        // Gmail always prepends its own, so the topmost one is Google's.
+        SenderAuthentication.Mailbox(pass, "bills@example.test", "imap.gmail.com").Should().BeTrue();
     }
 
     [Fact]

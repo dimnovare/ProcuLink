@@ -87,7 +87,7 @@ reads. Its full response surface:
 
 | Gate | Status | Reason string |
 |---|---|---|
-| Path is not `/api/inbound-email/postmark` | `404` | `not found` |
+| Path is not `/api/inbound-email/postmark` or `/api/inbound-email/postmark-bounce` | `404` | `not found` |
 | Method is not POST | `405` | `method not allowed` |
 | **`CF-Connecting-IP` not in `POSTMARK_WEBHOOK_SOURCES`** | **`503`** | `source address not allowed` |
 | Per-isolate token bucket empty | `429` | `rate limited` |

@@ -148,6 +148,25 @@ test("an allowlisted source IP is still forwarded to the origin", async () => {
   });
 });
 
+test("the bounce webhook is forwarded with the proxy header too", async () => {
+  await withStubbedOrigin(async (calls) => {
+    const res = await worker.fetch(
+      postmarkPost(
+        "https://inbound.proculink.eu/api/inbound-email/postmark-bounce?token=shared-token",
+        "50.31.156.77",
+      ),
+      { INBOUND_PROXY_SECRET: "s3cret" },
+    );
+
+    assert.equal(res.status, 200);
+    assert.equal(
+      calls[0].url,
+      "https://api.proculink.eu/api/inbound-email/postmark-bounce?token=shared-token",
+    );
+    assert.equal(calls[0].init.headers.get("X-Inbound-Proxy-Secret"), "s3cret");
+  });
+});
+
 test("the rate limiter keeps 429 to itself", async () => {
   await withStubbedOrigin(async () => {
     let limited = null;
