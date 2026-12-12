@@ -35,6 +35,9 @@ public sealed partial class PushDevicesController(ProcuLinkDbContext db, ICurren
     // An uncompressed P-256 point and a 16-byte secret: anything else could never be encrypted to, so it is refused, not kept forever.
     private static bool AreKeys(string? p256dh, string? auth) => Key(p256dh) is { Length: 65 } point && point[0] == 0x04 && Key(auth) is { Length: 16 };
 
+    /// <summary>Enough for a person's phones, tablets and browsers; every saved device costs the 5-minute alert run a request.</summary>
+    public const int MaxDevicesPerPerson = 10;
+
     [HttpPost]
     public async Task<IActionResult> Save([FromBody] PushDeviceRequest request, CancellationToken ct)
     {
@@ -44,6 +47,13 @@ public sealed partial class PushDevicesController(ProcuLinkDbContext db, ICurren
 
         var row = await db.Set<PushDevice>().FirstOrDefaultAsync(d => d.OrgId == tenant.OrganisationId && d.Endpoint == request.Endpoint, ct);
         var added = row is null;
+        if (added || row!.ClerkUserId != tenant.ClerkUserId)
+        {
+            // At the limit the person's oldest device makes room: someone re-installing the app is never refused.
+            db.RemoveRange(await db.Set<PushDevice>()
+                .Where(d => d.OrgId == tenant.OrganisationId && d.ClerkUserId == tenant.ClerkUserId && d.Endpoint != request.Endpoint)
+                .OrderByDescending(d => d.CreatedAt).Skip(MaxDevicesPerPerson - 1).ToListAsync(ct));
+        }
         if (row is null) db.Set<PushDevice>().Add(row = new PushDevice { Id = Guid.NewGuid(), OrgId = tenant.OrganisationId, Endpoint = request.Endpoint });
         row.ClerkUserId = tenant.ClerkUserId;
         row.P256dh = request.P256dh;
