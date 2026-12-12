@@ -105,9 +105,9 @@ public sealed class DestinationsController(
     {
         if (Refuse() is { } refused) return refused;
         if (!await billing.CanSendDocumentsAsync(tenant.OrganisationId, ct)) return Conflict(new { error = "processing_paused" });
-        var result = await destinations.TestAsync(tenant.OrganisationId, id, ct, by: tenant.ClerkUserId);
-        return result is null
+        var tested = await destinations.TestAsync(tenant.OrganisationId, id, ct, by: tenant.ClerkUserId, byEmail: ClerkClaims.Email(User));
+        return tested is not ({ } result, var sentTo)
             ? NotFoundBody()
-            : Ok(new { success = result.Success, message = result.ErrorMessage, responseCode = result.ResponseCode });
+            : Ok(new { success = result.Success, message = result.ErrorMessage, responseCode = result.ResponseCode, sentTo });
     }
 }

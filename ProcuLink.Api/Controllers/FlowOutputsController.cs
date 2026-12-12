@@ -367,10 +367,10 @@ public sealed class FlowOutputsController(ProcuLinkDbContext db, ICurrentTenantS
         using var content = new MemoryStream();
         await render.Result!.Content.CopyToAsync(content, ct);
         var payload = new TestPayload(content.ToArray(), FileNameSanitiser.Sanitise(Path.GetFileNameWithoutExtension(doc.FileName)) + render.Result.FileExtension, render.Result.ContentType);
-        var result = await destinations.TestAsync(orgId, request.DestinationId, ct, payload, tenant.ClerkUserId);
-        return result is null
+        var tested = await destinations.TestAsync(orgId, request.DestinationId, ct, payload, tenant.ClerkUserId, ClerkClaims.Email(User));
+        return tested is not ({ } result, var sentTo)
             ? NotFound(new { error = "destination_not_found" })
-            : Ok(new { success = result.Success, message = result.ErrorMessage, responseCode = result.ResponseCode });
+            : Ok(new { success = result.Success, message = result.ErrorMessage, responseCode = result.ResponseCode, sentTo });
     }
 
     /// <summary>Validates <paramref name="request"/> and copies it onto <paramref name="output"/>; returns the refusal, or null.</summary>
