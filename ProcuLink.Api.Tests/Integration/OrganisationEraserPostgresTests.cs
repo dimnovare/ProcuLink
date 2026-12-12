@@ -114,6 +114,7 @@ public sealed class OrganisationEraserPostgresTests(PostgresContainerFixture pos
             .SubjectClerkOrgId.Should().Be($"org_a{target:N}", "the receipt survives, keyed so the workspace is not re-created");
         (await check.Users.AnyAsync(u => u.Id == targetUser)).Should().BeFalse("a member no organisation holds any more is erased");
         (await check.Users.AnyAsync(u => u.Id == otherUser)).Should().BeTrue("a member of another organisation stays");
+        (await check.TrialGrants.CountAsync()).Should().Be(2, "a trial grant outlives its workspace, so erasing it gives no second trial");
         storage.Invocations.Where(i => i.Method.Name == nameof(IFileStorageService.DeleteAsync))
             .Select(i => (string)i.Arguments[0]).Should().BeEquivalentTo(targetFiles,
             "every stored file the target owns, children included, and nothing of the other org's");

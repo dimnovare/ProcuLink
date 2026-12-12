@@ -133,7 +133,9 @@ public sealed class TenantResolutionMiddleware
         HttpContext context,
         ProcuLinkDbContext requestDb,
         IAnalyticsService analytics,
-        DbContextOptions<ProcuLinkDbContext> dbOptions)
+        DbContextOptions<ProcuLinkDbContext> dbOptions,
+        IHttpClientFactory? http = null,
+        IConfiguration? config = null)
     {
         // Tenant resolution touches the database, and the database is Neon, which suspends when
         // idle. A transient fault here used to reach the client as whatever the failure happened
@@ -146,7 +148,7 @@ public sealed class TenantResolutionMiddleware
         // the one that fires.)
         try
         {
-            await ResolveTenantAsync(context, analytics, dbOptions);
+            await ResolveTenantAsync(context, analytics, dbOptions, http, config);
         }
         catch (Exception ex) when (IsTransientDatabaseFault(ex))
         {
@@ -176,7 +178,9 @@ public sealed class TenantResolutionMiddleware
     private async Task ResolveTenantAsync(
         HttpContext context,
         IAnalyticsService analytics,
-        DbContextOptions<ProcuLinkDbContext> dbOptions)
+        DbContextOptions<ProcuLinkDbContext> dbOptions,
+        IHttpClientFactory? http,
+        IConfiguration? config)
     {
         var sub = context.User.FindFirst("sub")?.Value;
 
@@ -230,7 +234,7 @@ public sealed class TenantResolutionMiddleware
                 else
                 {
                     // (1b) Not found → provision a new workspace.
-                    await ProvisionAsync(context, db, analytics, clerkOrgId, orgSlug, sub);
+                    await ProvisionAsync(context, db, analytics, clerkOrgId, orgSlug, sub, http, config);
                 }
             }
             else if (!string.IsNullOrEmpty(sub))
@@ -338,7 +342,7 @@ public sealed class TenantResolutionMiddleware
     /// </summary>
     private async Task ProvisionAsync(
         HttpContext context, ProcuLinkDbContext db, IAnalyticsService analytics,
-        string clerkOrgId, string? orgSlug, string? sub)
+        string clerkOrgId, string? orgSlug, string? sub, IHttpClientFactory? http, IConfiguration? config)
     {
         var ct = context.RequestAborted;
 
@@ -391,17 +395,21 @@ public sealed class TenantResolutionMiddleware
 
         var now = _utcNow();
         var orgName = orgSlug ?? clerkOrgId;
+        var orgId = Guid.NewGuid();
+        // One free trial per person. A trial already used starts ended: the effective end is never before
+        // start + PilotDuration, so the start is set that far back. An admin trial override re-opens it.
+        var used = await TrialAlreadyUsedAsync(db, http, config, sub, orgId, now, ct);
         var newOrg = new Organisation
         {
-            Id             = Guid.NewGuid(),
+            Id             = orgId,
             ClerkOrgId     = clerkOrgId,
             Name           = orgName,
             Slug           = GenerateSlug(orgName),
             Plan           = "pilot",
-            AccountStatus  = "trialing",
+            AccountStatus  = used ? AccountStatusConstants.TrialExpired : "trialing",
             CreatedAt      = now,
-            TrialStartedAt = now,
-            TrialEndsAt    = now.Add(PlanConstants.PilotDuration),
+            TrialStartedAt = used ? now - PlanConstants.PilotDuration : now,
+            TrialEndsAt    = used ? now : now.Add(PlanConstants.PilotDuration),
         };
 
         db.Organisations.Add(newOrg);
@@ -444,6 +452,32 @@ public sealed class TenantResolutionMiddleware
 
         context.Items[CurrentTenantService.Items.OrganisationId] = newOrg.Id;
         StampRole(context, ClerkOrgRole.FromClaims(context.User));
+    }
+
+    /// <summary>
+    /// True when one of the creator's verified email addresses has already had a trial; otherwise records them
+    /// (saved with the new organisation). When the addresses cannot be read the trial is given: sign-up never waits on it.
+    /// </summary>
+    private async Task<bool> TrialAlreadyUsedAsync(
+        ProcuLinkDbContext db, IHttpClientFactory? http, IConfiguration? config, string? sub, Guid orgId, DateTime now, CancellationToken ct)
+    {
+        var key = config?["Clerk:SecretKey"];
+        var emails = http is null || string.IsNullOrWhiteSpace(key) || string.IsNullOrEmpty(sub) ? null
+            : await ClerkUserEmails.FetchVerifiedAsync(http.CreateClient("clerk"), key, sub, _logger, ct);
+        if (emails is null)
+        {
+            _logger.LogWarning("Trial check skipped for organisation {OrgId}: the creator's email addresses could not be read; the trial is given.", orgId);
+            return false;
+        }
+
+        var hashes = emails.Select(TrialGrant.HashOf).Distinct().ToList();
+        if (await db.TrialGrants.AnyAsync(g => hashes.Contains(g.Id), ct))
+        {
+            _logger.LogInformation("Organisation {OrgId} starts with its trial ended: its creator has had one.", orgId);
+            return true;
+        }
+        db.TrialGrants.AddRange(hashes.Select(h => new TrialGrant { Id = h, FirstOrgId = orgId, GrantedAt = now }));
+        return false;
     }
 
     /// <summary>
