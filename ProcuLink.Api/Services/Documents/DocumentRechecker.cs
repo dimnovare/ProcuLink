@@ -54,26 +54,28 @@ public sealed class DocumentRechecker(ProcuLinkDbContext db, DocumentEngineGate 
         await db.SaveChangesAsync(ct);
     }
 
+    /// <summary>Whether another copy of this number makes the document a repeat. Also run again by the automatic sender, just before it claims.</summary>
+    public static async Task<bool> IsRepeatAsync(ProcuLinkDbContext db, FlowDocument doc, string key, CancellationToken ct)
+    {
+        var keyHash = RemovedDocumentFingerprint.HashOf(key);
+        // A sample is invented: its number never makes a real document a repeat.
+        var others = await db.FlowDocuments
+            .Where(d => d.OrgId == doc.OrgId && d.FlowId == doc.FlowId && d.DedupKey == key && d.Id != doc.Id && !d.IsSample)
+            .Select(d => new { d.Id, d.CreatedAt, d.Status })
+            .ToListAsync(ct);
+        // A copy the flow already sent, or is sending, is a repeat whenever it arrived: a document moved in later must not send the number twice.
+        return others.Any(d => d.Status is DocumentStatus.Sent or DocumentStatus.Sending || d.CreatedAt < doc.CreatedAt
+            || (d.CreatedAt == doc.CreatedAt && d.Id.CompareTo(doc.Id) < 0))
+            // A sent copy a person removed is an earlier copy.
+            || await db.RemovedDocumentFingerprints.AnyAsync(f => f.OrgId == doc.OrgId && f.FlowId == doc.FlowId && f.DedupKeyHash == keyHash, ct);
+    }
+
     public async Task ApplyAsync(FlowDocument doc, Flow flow, ReadResult read, CancellationToken ct, FlowConfig? config = null, OutputRuleChecks.Batch? batch = null)
     {
         // Spec section 6: the document number, else the file hash.
         doc.DedupKey = DocumentChecks.DedupKeyOf(read) ?? (string.IsNullOrEmpty(doc.Sha256) ? null : DocumentChecks.FileHashKeyPrefix + doc.Sha256);
 
-        var duplicate = false;
-        if (doc.DedupKey is { } key)
-        {
-            var keyHash = RemovedDocumentFingerprint.HashOf(key);
-            // A sample is invented: its number never makes a real document a repeat.
-            var others = await db.FlowDocuments
-                .Where(d => d.OrgId == doc.OrgId && d.FlowId == doc.FlowId && d.DedupKey == key && d.Id != doc.Id && !d.IsSample)
-                .Select(d => new { d.Id, d.CreatedAt, d.Status })
-                .ToListAsync(ct);
-            // A copy the flow already sent, or is sending, is a repeat whenever it arrived: a document moved in later must not send the number twice.
-            duplicate = others.Any(d => d.Status is DocumentStatus.Sent or DocumentStatus.Sending || d.CreatedAt < doc.CreatedAt
-                || (d.CreatedAt == doc.CreatedAt && d.Id.CompareTo(doc.Id) < 0))
-                // A sent copy a person removed is an earlier copy.
-                || await db.RemovedDocumentFingerprints.AnyAsync(f => f.OrgId == doc.OrgId && f.FlowId == doc.FlowId && f.DedupKeyHash == keyHash, ct);
-        }
+        var duplicate = doc.DedupKey is { } key && await IsRepeatAsync(db, doc, key, ct);
 
         // Anyone who knows a workspace's address can email it: on a flow that sends by itself, the first emailed document from an address
         // the workspace never sent a document from waits for a person. Once a person sends it, the address is trusted.

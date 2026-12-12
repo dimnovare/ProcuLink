@@ -164,7 +164,11 @@ public sealed class DocumentSender(ProcuLinkDbContext db, IBillingService billin
         }
 
         // Claim: a double Send, a person racing an automatic send, or an edit since we rendered finds zero rows here.
-        if (!await ClaimAsync(doc, observed, observedAt, DocumentStatus.Sending, ct)) return Refuse("not_ready");
+        if (mode == SendMode.Automatic && doc.DedupKey is { } key)
+        {
+            if (await ClaimUnlessRepeatAsync(doc, observed, observedAt, key, ct) is { } refused) return Refuse(refused);
+        }
+        else if (!await ClaimAsync(doc, observed, observedAt, DocumentStatus.Sending, ct)) return Refuse("not_ready");
         // Saved with the send itself (StoreAsync's SaveChanges), so a confirmation is recorded exactly when it was acted on.
         if (issue is { Confirm: { } confirmed })
             DocumentAudit.Add(db, doc, "document.ksef_issue_confirmed", new { confirm = confirmed, environment = "production" }, userId);
@@ -308,6 +312,32 @@ public sealed class DocumentSender(ProcuLinkDbContext db, IBillingService billin
 
     /// <summary>Postgres stores microseconds; a just-saved tracked entity still holds 100ns ticks. Compare at the stored precision.</summary>
     private static DateTime Micros(DateTime t) => t.AddTicks(-(t.Ticks % 10));
+
+    /// <summary>
+    /// An automatic send checks the number again as it claims: two copies read at nearly the same moment were each checked before the
+    /// other was saved. The flow's row is the lock, so the second claim waits for the first to commit, sees it sending, and is held
+    /// for a person exactly as the read holds a repeat. Returns the refusal, or null once claimed.
+    /// </summary>
+    private async Task<string?> ClaimUnlessRepeatAsync(FlowDocument doc, string observed, DateTime observedAt, string key, CancellationToken ct)
+    {
+        await using var tx = db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
+        if (tx is not null)
+            await db.Flows.Where(f => f.Id == doc.FlowId && f.OrgId == doc.OrgId).ExecuteUpdateAsync(s => s.SetProperty(f => f.UpdatedAt, f => f.UpdatedAt), ct);
+        var repeat = await DocumentRechecker.IsRepeatAsync(db, doc, key, ct);
+        // Held only if still as loaded: a person's send or edit since then is never overwritten.
+        string? refused = !await ClaimAsync(doc, observed, observedAt, repeat ? DocumentStatus.NeedsReview : DocumentStatus.Sending, ct) ? "not_ready"
+            : repeat ? DocumentChecks.Duplicate : null;
+        if (refused == DocumentChecks.Duplicate)
+        {
+            var checks = DocumentJson.Deserialize<List<DocumentCheck>>(doc.ChecksJson);
+            if (!checks.Any(c => c.Code == DocumentChecks.Duplicate && !c.Passed))
+                doc.ChecksJson = DocumentJson.Serialize(checks.Append(new DocumentCheck(DocumentChecks.Duplicate, false, null, DocumentChecks.DuplicateMessage)));
+            (doc.StatusReason, doc.StatusDetail) = (null, null);
+            await db.SaveChangesAsync(ct);
+        }
+        if (tx is not null) await tx.CommitAsync(ct);
+        return refused;
+    }
 
     /// <summary>Moves the document between statuses only if it is still in <paramref name="from"/>.</summary>
     private async Task<bool> ClaimAsync(FlowDocument doc, string from, DateTime? fromUpdatedAt, string to, CancellationToken ct)

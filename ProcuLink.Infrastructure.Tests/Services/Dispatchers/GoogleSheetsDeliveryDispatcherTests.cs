@@ -15,7 +15,7 @@ namespace ProcuLink.Infrastructure.Tests.Services.Dispatchers;
 public class GoogleSheetsDeliveryDispatcherTests
 {
     /// <summary>Stands in for Sheets behind the "google" client; records every request.</summary>
-    private sealed class FakeSheets(string rowOneJson, string metaJson = "{}") : HttpMessageHandler, IHttpClientFactory
+    private sealed class FakeSheets(string rowOneJson, string metaJson = "{}", Exception? appendFails = null) : HttpMessageHandler, IHttpClientFactory
     {
         public readonly List<(HttpMethod Method, string Url, string Body)> Requests = [];
 
@@ -26,6 +26,7 @@ public class GoogleSheetsDeliveryDispatcherTests
         {
             var url = Uri.UnescapeDataString(request.RequestUri!.ToString());
             Requests.Add((request.Method, url, request.Content is null ? "" : await request.Content.ReadAsStringAsync(ct)));
+            if (request.Method == HttpMethod.Post && appendFails is not null) throw appendFails;
             var json = request.Method == HttpMethod.Post ? "{}" : url.Contains("/values/") ? rowOneJson : metaJson;
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
         }
@@ -98,6 +99,18 @@ public class GoogleSheetsDeliveryDispatcherTests
         (await Send(sheets, "No,Summa,Summa 2\r\nACME-1,10,12\r\n", "text/csv")).Success.Should().BeTrue();
 
         Appended(sheets).Should().BeEquivalentTo(new[] { new[] { "ACME-1", "10", "12" } }, o => o.WithStrictOrdering());
+    }
+
+    [Fact]
+    public async Task An_append_whose_outcome_is_unknown_is_final_but_one_that_never_connected_is_retried()
+    {
+        var timedOut = await Send(new FakeSheets("{}", appendFails: new TaskCanceledException()), "A-1,2\r\n", "text/csv");
+        timedOut.Outcome.Should().Be(DeliveryOutcome.NotRetryable);
+        timedOut.ErrorMessage.Should().Be(DeliveryResult.MayAlreadyBeSent);
+
+        var refused = await Send(new FakeSheets("{}", appendFails: new HttpRequestException("x", new System.Net.Sockets.SocketException())), "A-1,2\r\n", "text/csv");
+        refused.Outcome.Should().NotBe(DeliveryOutcome.NotRetryable);
+        refused.ErrorMessage.Should().Be("Google Sheets could not be reached.");
     }
 
     [Fact]
