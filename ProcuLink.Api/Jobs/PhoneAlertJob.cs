@@ -15,10 +15,14 @@ public sealed record PhoneAlert(string Tag, string Title, string Body, string Pa
 /// Hangfire recurring job (every 5 minutes, all orgs; an unscoped Worker context, so every query names its OrgId): reads the audit events the pipeline
 /// already writes, like <see cref="DocumentNotificationJob"/>, and sends each device at most one alert per kind, plus one daily summary at 16:00 UTC.
 /// A device's watermark and <c>SummaryOn</c> are saved right after its sends, so a second run never repeats an alert.
+/// The watermark moves only once the push service took this run's alerts: a refused or timed-out send is retried by the next runs,
+/// for at most <see cref="RetryFor"/>, so an outage never ends in a burst of old alerts.
 /// </summary>
 public class PhoneAlertJob(ProcuLinkDbContext db, IPhoneAlertSender sender, DocumentEngineGate gate, ILogger<PhoneAlertJob> log)
 {
     public const int SummaryHourUtc = 16;
+    /// <summary>Twelve 5-minute runs; after that a still-refused alert is dropped.</summary>
+    public static readonly TimeSpan RetryFor = TimeSpan.FromHours(1);
     private const string Read = "document.read", DeliveryFailed = "document.delivery_failed";
 
     [DisableConcurrentExecution(600)]
@@ -70,19 +74,26 @@ public class PhoneAlertJob(ProcuLinkDbContext db, IPhoneAlertSender sender, Docu
                     {
                         today ??= await docs.CountAsync(d => d.CreatedAt >= now.Date, ct);
                         if (today > 0) alerts.Add(("summary", waiting.Count));
-                        device.SummaryOn = DateOnly.FromDateTime(now);
+                        else device.SummaryOn = DateOnly.FromDateTime(now);
                     }
 
-                    var gone = false;
+                    bool gone = false, refused = false, told = false;
                     foreach (var (tag, n) in alerts)
                     {
                         var json = DocumentJson.Serialize(new PhoneAlert(tag, "ProcuLink", Body(tag, n, today ?? 0), Path(tag), waiting.Count));
-                        if (await sender.SendAsync(device, json, tag, ct) != PushResult.Gone) continue;
-                        db.Remove(device);
-                        gone = true;
+                        var result = await sender.SendAsync(device, json, tag, ct);
+                        if (result == PushResult.Sent)
+                        {
+                            if (tag == "summary") device.SummaryOn = DateOnly.FromDateTime(now);
+                            else told = true;
+                            continue;
+                        }
+                        if (result == PushResult.Gone) { db.Remove(device); gone = true; }
+                        else refused = true;
                         break;
                     }
-                    if (!gone) device.LastCheckedAt = now;
+                    // Kept on a refusal so the next run sends it again; moved anyway once an alert of this run was taken (never sent twice) or is too old.
+                    if (!gone && (!refused || told || device.LastCheckedAt < now - RetryFor)) device.LastCheckedAt = now;
                     await db.SaveChangesAsync(ct);
                 }
             }

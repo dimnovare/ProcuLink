@@ -85,6 +85,21 @@ public class PushDevicesTests(DocumentEngineTestFactory factory) : IClassFixture
         factory.Enqueued<ProcuLink.Api.Jobs.PhoneAlertJob>().Should().Be(queued + 1);
     }
 
+    [Fact]
+    public async Task One_device_past_the_limit_replaces_the_persons_oldest()
+    {
+        await Clear();
+        var a = ClientAs("user_PD_A");
+        var limit = ProcuLink.Api.Controllers.PushDevicesController.MaxDevicesPerPerson;
+        for (var i = 0; i <= limit; i++)
+            (await a.PostAsJsonAsync("/api/push-devices", new { endpoint = $"https://fcm.googleapis.com/fcm/send/plan20-cap{i}", p256dh = P256dh, auth = Auth }))
+                .StatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        var endpoints = (await Devices()).Select(d => d.Endpoint).ToList();
+        endpoints.Should().HaveCount(limit).And.NotContain("https://fcm.googleapis.com/fcm/send/plan20-cap0")
+            .And.Contain($"https://fcm.googleapis.com/fcm/send/plan20-cap{limit}");
+    }
+
     [Theory]
     [InlineData("http://fcm.googleapis.com/x", false)]
     [InlineData("https://169.254.169.254/latest", false)]
