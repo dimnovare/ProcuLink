@@ -33,7 +33,8 @@ public sealed class DestinationException(string code, string? detail = null) : E
 /// <summary>Org-level reusable destinations. Delivery itself is the existing dispatchers'; this only stores, validates and test-sends.</summary>
 public sealed class FlowDestinationService(
     ProcuLinkDbContext db, DeliveryEncryptionService encryption, IEnumerable<IDeliveryDispatcher> dispatchers,
-    LinkedAccountAvailability availability, IMicrosoftDriveLinks links)
+    LinkedAccountAvailability availability, IMicrosoftDriveLinks links,
+    IHttpClientFactory? http = null, IConfiguration? config = null, ILogger<FlowDestinationService>? log = null)
 {
     public const string TestFileName = "TEST_proculink-test.txt";
     public const string TestFileContent = "ProcuLink test send. This file is a test and contains no document data.\n";
@@ -350,7 +351,7 @@ public sealed class FlowDestinationService(
             : encryption.Decrypt(d.EncryptedCredentials, new CredentialScope(d.OrgId, Purpose, d.Id));
 
     /// <summary>Null when the destination is not this org's. The send is real; only its content is marked as a test (a given <paramref name="payload"/> goes as <c>TEST_</c> + its file name).
-    /// An email test goes only to the person testing (<paramref name="byEmail"/>, else the address the daily member sync stored), returned as <c>SentTo</c>.</summary>
+    /// An email test goes only to the person testing (<paramref name="byEmail"/>, else the address the daily member sync stored, else their first verified address in Clerk), returned as <c>SentTo</c>.</summary>
     public async Task<(DeliveryResult Result, string? SentTo)?> TestAsync(Guid orgId, Guid id, CancellationToken ct, TestPayload? payload = null, string? by = null, string? byEmail = null)
     {
         var d = await db.Set<FlowDestination>().FirstOrDefaultAsync(x => x.OrgId == orgId && x.Id == id, ct);
@@ -358,7 +359,9 @@ public sealed class FlowDestinationService(
 
         var isEmail = d.Protocol == DeliveryProtocolConstants.Email;
         if (isEmail && byEmail is null && by is not null)
-            byEmail = await db.Set<NotificationSetting>().Where(s => s.OrgId == orgId && s.ClerkUserId == by).Select(s => s.Email).FirstOrDefaultAsync(ct);
+            byEmail = await db.Set<NotificationSetting>().Where(s => s.OrgId == orgId && s.ClerkUserId == by).Select(s => s.Email).FirstOrDefaultAsync(ct)
+                ?? (http is null || log is null || config?["Clerk:SecretKey"] is not { Length: > 0 } key ? null
+                    : (await ClerkUserEmails.FetchVerifiedAsync(http.CreateClient("clerk"), key, by, log, ct))?.FirstOrDefault());
 
         DeliveryResult result;
         var dispatcher = dispatchers.FirstOrDefault(x => x.Protocol == d.Protocol);
