@@ -100,6 +100,11 @@ public static class OrgQueryFilters
                 "about (the organisation-erase receipt). An org column with an FK would erase " +
                 "the receipt with the org; SubjectOrgId is deliberately not an org column.",
 
+            [typeof(TrialGrant)] =
+                "One free trial per person: hashed email addresses that have had a trial. A grant must " +
+                "outlive the workspace it was given to, and it is read while a new workspace is provisioned, " +
+                "before any tenant is known; FirstOrgId is deliberately not an org column.",
+
             [typeof(InterchangeNumber)] =
                 "A deployment-wide counter for X12 / EDIFACT interchange control numbers. Rows hold no " +
                 "tenant data and are never read back; the counter is global because orgs without partner " +
