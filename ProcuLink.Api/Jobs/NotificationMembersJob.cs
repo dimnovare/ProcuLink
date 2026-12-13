@@ -8,7 +8,7 @@ using ProcuLink.Infrastructure;
 namespace ProcuLink.Api.Jobs;
 
 /// <summary>
-/// Hangfire recurring job (daily, all orgs; an unscoped Worker context): mirrors each workspace's Clerk membership into its notification settings. People who left lose their row,
+/// Hangfire recurring job (hourly, all orgs; an unscoped Worker context): mirrors each workspace's Clerk membership into its notification settings. People who left lose their row,
 /// new members get a row with both switches off, and a member's email is filled in from Clerk. A failed or incomplete fetch is unknown, not "no members", so that org is skipped untouched.
 /// </summary>
 public class NotificationMembersJob(IHttpClientFactory http, IConfiguration config, ProcuLinkDbContext db, DocumentEngineGate gate, ILogger<NotificationMembersJob> log)
@@ -17,7 +17,7 @@ public class NotificationMembersJob(IHttpClientFactory http, IConfiguration conf
     public async Task RunAsync(CancellationToken ct)
     {
         var key = config["Clerk:SecretKey"];
-        if (string.IsNullOrWhiteSpace(key)) { log.LogInformation("Notification member sync skipped: no Clerk secret key is configured"); return; }
+        if (string.IsNullOrWhiteSpace(key)) { log.LogWarning("Notification member sync skipped: no Clerk secret key is configured"); return; }
 
         var orgs = await db.Organisations.AsNoTracking().Where(o => o.ClerkOrgId != "").Select(o => new { o.Id, o.ClerkOrgId }).ToListAsync(ct);
         foreach (var org in orgs.Where(o => gate.IsEnabled(o.Id)))

@@ -45,7 +45,7 @@ public class Worker : BackgroundService
         _recurringJobs.AddOrUpdate<ProcuLink.Api.Jobs.NotificationMembersJob>(
             "notification-members",
             job => job.RunAsync(CancellationToken.None),
-            "7 3 * * *");
+            "7 * * * *");
 
         _recurringJobs.AddOrUpdate<ProcuLink.Api.Jobs.FlowPickupDispatchJob>(
             "flow-pickup",
