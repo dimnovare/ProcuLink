@@ -53,14 +53,6 @@ public sealed class InboundAddressService : IInboundAddressService
     /// <summary>Characters of the token kept in the clear for list UIs and log correlation.</summary>
     private const int PrefixLength = 6;
 
-    /// <summary>
-    /// Default overlap, in days, granted to a backfilled legacy slug address. Long enough for an
-    /// operator to hand every buyer the new address, short enough that the guessable scheme does
-    /// not outlive the memory of the migration. Override with
-    /// <c>Inbound:LegacyAddressGraceDays</c>.
-    /// </summary>
-    private const int DefaultLegacyGraceDays = 90;
-
     /// <summary>Minimum interval between <c>LastUsedAt</c> writes, mirroring <c>ApiKeyAuthHandler</c>.</summary>
     private static readonly TimeSpan LastUsedThrottle = TimeSpan.FromMinutes(5);
 
@@ -246,7 +238,6 @@ public sealed class InboundAddressService : IInboundAddressService
             return 0;
         }
 
-        var legacyExpiry = DateTime.UtcNow.AddDays(LegacyGraceDays());
         var inserted = 0;
 
         var orgs = await _db.Organisations
@@ -274,26 +265,9 @@ public sealed class InboundAddressService : IInboundAddressService
                     inserted++;
                 }
 
-                // The slug address is what buyers already have in their address books, so it is
-                // registered rather than cut off — but with a hard expiry, so the weak scheme
-                // retires itself rather than depending on anyone remembering to end it.
-                if (!existing.Contains(InboundAddressKind.LegacySlug)
-                    && !string.IsNullOrWhiteSpace(org.Slug))
-                {
-                    var slugToken = org.Slug.Trim().ToLowerInvariant();
-                    var slugHash = ComputeHash(slugToken, secret);
-                    var slugTaken = await _db.OrgInboundAddresses
-                        .AsNoTracking()
-                        .AnyAsync(a => a.TokenHash == slugHash, ct);
-
-                    if (!slugTaken)
-                    {
-                        _db.OrgInboundAddresses.Add(BuildRow(
-                            org.Id, slugToken, secret, InboundAddressKind.LegacySlug,
-                            "Legacy slug address (retiring)", legacyExpiry));
-                        inserted++;
-                    }
-                }
+                // No slug address is minted any more: the slug is guessable (workspace name + 4 hex),
+                // and the 90-day grace for buyers who had it is long over. Rows minted earlier keep
+                // resolving until their own expiry.
 
                 await _db.SaveChangesAsync(ct);
             }
@@ -395,11 +369,5 @@ public sealed class InboundAddressService : IInboundAddressService
     {
         var secret = _config["Security:ApiKeyHashSecret"];
         return string.IsNullOrWhiteSpace(secret) ? null : secret;
-    }
-
-    private int LegacyGraceDays()
-    {
-        var raw = _config["Inbound:LegacyAddressGraceDays"];
-        return int.TryParse(raw, out var days) && days > 0 ? days : DefaultLegacyGraceDays;
     }
 }

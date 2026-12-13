@@ -19,6 +19,8 @@ public sealed class FlowIntakesController(
     private IActionResult? Refuse() =>
         gate.IsEnabled(tenant.OrganisationId) ? null : StatusCode(403, new { error = "document_engine_not_enabled" });
 
+    private const int MaxPickups = 10;
+
     private static IActionResult IntakeNotFound() => new NotFoundObjectResult(new { error = "intake_not_found" });
 
     /// <summary>The engine gate, then the flow: a flow of another organisation is a 404.</summary>
@@ -46,6 +48,10 @@ public sealed class FlowIntakesController(
     public async Task<IActionResult> Create(Guid flowId, [FromBody] IntakeRequest request, CancellationToken ct)
     {
         if (await Check(flowId, ct) is { } refused) return refused;
+        // Each pickup polls a remote server on a schedule; an unbounded number per workspace is unbounded outbound load.
+        if (IntakeKind.Pickups.Contains(request.Kind?.Trim().ToLowerInvariant() ?? "")
+            && await db.FlowIntakes.CountAsync(i => i.OrgId == tenant.OrganisationId && IntakeKind.Pickups.Contains(i.Kind), ct) >= MaxPickups)
+            return Rejected(new IntakeException("invalid_intake", $"You can have up to {MaxPickups} pickups in a workspace."));
         try
         {
             var saved = await intakes.SaveAsync(tenant.OrganisationId, flowId, null, request, ct);
