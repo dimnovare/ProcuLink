@@ -2,6 +2,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Hangfire;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.RateLimiting;
 using ProcuLink.Api.Jobs;
 using ProcuLink.Core.Documents;
@@ -89,50 +90,16 @@ public sealed class InboundEmailController : ControllerBase
         "safety is deliberate rather than incidental.")]
     [EnableRateLimiting("upload")]
     [Consumes("application/json")]
+    [TransportCheck]
+    // Postmark's inbound maximum is 35 MB a message; the 30 MB server default would refuse a large one before the per-attachment 10 MB check could record it.
+    [RequestSizeLimit(40_000_000)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     public async Task<IActionResult> Postmark([FromBody] PostmarkInboundPayload? body, CancellationToken ct)
     {
-        // ── 1. Token check ───────────────────────────────────────────────────
-        var expected = _config["Inbound:Postmark:WebhookToken"];
-        if (string.IsNullOrWhiteSpace(expected))
-        {
-            // Misconfiguration — refuse to accept inbound mail if the operator
-            // has not set a token. Returning 401 instead of 500 keeps the
-            // surface uniform from the webhook caller's perspective.
-            _logger.LogError("Postmark inbound webhook called but Inbound:Postmark:WebhookToken is not configured.");
-            return Unauthorized(new { error = "Inbound webhook is not configured." });
-        }
-
-        // Postmark INBOUND webhooks cannot send a custom request header — inbound
-        // deliveries are authenticated by HTTP Basic-Auth or a token embedded in the
-        // configured webhook URL. Accept the token from (in priority order): the
-        // X-Postmark-Server-Token header (back-compat), a ?token= query param, or the
-        // password half of HTTP Basic-Auth. (X-Postmark-Server-Token is an outbound-API
-        // header and is never present on inbound POSTs.)
-        var presented = ResolvePresentedToken(Request);
-        if (!CryptoEquals(expected, presented))
-        {
-            _logger.LogWarning("Postmark inbound webhook rejected: bad or missing token (header/query/basic-auth).");
-            return Unauthorized(new { error = "Invalid webhook token." });
-        }
-
-        // ── 1b. Edge-proxy secret (opt-in) ───────────────────────────────────
-        // When Inbound:Postmark:ProxySecret is set, requests must also carry the
-        // X-Inbound-Proxy-Secret header injected by the Cloudflare inbound-verify
-        // Worker (docs/infra/postmark-inbound-verify-worker) — closing the direct
-        // door to this endpoint so only Worker-vetted traffic (Postmark source IPs)
-        // gets through. Unset = inert, so the code ships dark until the operator
-        // deploys the Worker and sets the env var. Same 401 shape as a token
-        // failure to keep the reject surface uniform.
-        var proxySecret = _config["Inbound:Postmark:ProxySecret"];
-        if (!string.IsNullOrWhiteSpace(proxySecret)
-            && !CryptoEquals(proxySecret, Request.Headers["X-Inbound-Proxy-Secret"].FirstOrDefault() ?? string.Empty))
-        {
-            _logger.LogWarning("Postmark inbound webhook rejected: bad or missing X-Inbound-Proxy-Secret (edge proxy gate).");
-            return Unauthorized(new { error = "Invalid webhook token." });
-        }
+        // ── 1. Token check (also run by [TransportCheck] before the body is read) ──
+        if (TransportRefusal(Request, _config, _logger) is { } refused) return refused;
 
         // ── 2. Payload validation ────────────────────────────────────────────
         // Both branches answer 200 (see Ignored): a re-delivery carries the same
@@ -423,6 +390,63 @@ public sealed class InboundEmailController : ControllerBase
         }
 
         return null;
+    }
+
+    /// <summary>The transport check (token, then the edge-proxy secret): the refusal, or null. Runs as a filter before the body is read, and again in the action.</summary>
+    private static IActionResult? TransportRefusal(HttpRequest request, IConfiguration config, ILogger logger)
+    {
+        // ── 1. Token check ───────────────────────────────────────────────────
+        var expected = config["Inbound:Postmark:WebhookToken"];
+        if (string.IsNullOrWhiteSpace(expected))
+        {
+            // Misconfiguration — refuse to accept inbound mail if the operator
+            // has not set a token. Returning 401 instead of 500 keeps the
+            // surface uniform from the webhook caller's perspective.
+            logger.LogError("Postmark inbound webhook called but Inbound:Postmark:WebhookToken is not configured.");
+            return new UnauthorizedObjectResult(new { error = "Inbound webhook is not configured." });
+        }
+
+        // Postmark INBOUND webhooks cannot send a custom request header — inbound
+        // deliveries are authenticated by HTTP Basic-Auth or a token embedded in the
+        // configured webhook URL. Accept the token from (in priority order): the
+        // X-Postmark-Server-Token header (back-compat), a ?token= query param, or the
+        // password half of HTTP Basic-Auth. (X-Postmark-Server-Token is an outbound-API
+        // header and is never present on inbound POSTs.)
+        var presented = ResolvePresentedToken(request);
+        if (!CryptoEquals(expected, presented))
+        {
+            logger.LogWarning("Postmark inbound webhook rejected: bad or missing token (header/query/basic-auth).");
+            return new UnauthorizedObjectResult(new { error = "Invalid webhook token." });
+        }
+
+        // ── 1b. Edge-proxy secret (opt-in) ───────────────────────────────────
+        // When Inbound:Postmark:ProxySecret is set, requests must also carry the
+        // X-Inbound-Proxy-Secret header injected by the Cloudflare inbound-verify
+        // Worker (docs/infra/postmark-inbound-verify-worker) — closing the direct
+        // door to this endpoint so only Worker-vetted traffic (Postmark source IPs)
+        // gets through. Unset = inert, so the code ships dark until the operator
+        // deploys the Worker and sets the env var. Same 401 shape as a token
+        // failure to keep the reject surface uniform.
+        var proxySecret = config["Inbound:Postmark:ProxySecret"];
+        if (!string.IsNullOrWhiteSpace(proxySecret)
+            && !CryptoEquals(proxySecret, request.Headers["X-Inbound-Proxy-Secret"].FirstOrDefault() ?? string.Empty))
+        {
+            logger.LogWarning("Postmark inbound webhook rejected: bad or missing X-Inbound-Proxy-Secret (edge proxy gate).");
+            return new UnauthorizedObjectResult(new { error = "Invalid webhook token." });
+        }
+
+        return null;
+    }
+
+    /// <summary>Refuses a request without the token before model binding, so a stranger cannot make the API read and parse a large body.</summary>
+    private sealed class TransportCheckAttribute : Attribute, IAsyncResourceFilter
+    {
+        public async Task OnResourceExecutionAsync(ResourceExecutingContext context, ResourceExecutionDelegate next)
+        {
+            var services = context.HttpContext.RequestServices;
+            context.Result = TransportRefusal(context.HttpContext.Request, services.GetRequiredService<IConfiguration>(), services.GetRequiredService<ILogger<InboundEmailController>>());
+            if (context.Result is null) await next();
+        }
     }
 
     /// <summary>

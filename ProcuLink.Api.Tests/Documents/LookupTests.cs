@@ -48,6 +48,27 @@ public class LookupTests(DocumentEngineTestFactory factory) : IClassFixture<Docu
     }
 
     [Fact]
+    public async Task Lookup_create_change_and_remove_each_write_an_audit_row_without_the_values()
+    {
+        var http = factory.ClientFor(Org);
+        var id = (await Create(http, "Audited codes", ("SECRET-FROM", "SECRET-TO"))).Id;
+        (await http.PutAsJsonAsync($"/api/lookups/{id}", new { name = "Audited codes", entries = Entries(("SECRET-FROM", "SECRET-TO2")) })).EnsureSuccessStatusCode();
+        (await http.DeleteAsync($"/api/lookups/{id}")).StatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        using var scope = factory.Services.CreateScope();
+        var rows = await scope.ServiceProvider.GetRequiredService<ProcuLinkDbContext>().AuditEvents.AsNoTracking()
+            .Where(e => e.OrgId == Org && e.EntityId == id).OrderBy(e => e.CreatedAt).ToListAsync();
+        rows.Select(e => e.Action).Should().Equal("lookup.created", "lookup.changed", "lookup.removed");
+        foreach (var e in rows)
+        {
+            e.EntityType.Should().Be("Lookup");
+            e.Payload!.RootElement.GetProperty("lookup").GetString().Should().Be("Audited codes");
+            e.Payload.RootElement.GetProperty("by").GetString().Should().NotBeNullOrEmpty();
+            e.Payload.RootElement.GetRawText().Should().NotContain("SECRET", "the table values stay out of History");
+        }
+    }
+
+    [Fact]
     public async Task Lookup_RefusesDuplicateFromAndOversize()
     {
         var http = factory.ClientFor(Org);

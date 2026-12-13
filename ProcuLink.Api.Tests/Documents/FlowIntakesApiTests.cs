@@ -54,6 +54,38 @@ public class FlowIntakesApiTests(DocumentEngineTestFactory factory) : IClassFixt
     }
 
     [Fact]
+    public async Task Inbound_email_webhook_refuses_a_missing_token_before_reading_the_body()
+    {
+        using var content = new StringContent("{not json", System.Text.Encoding.UTF8, "application/json");
+        var response = await factory.CreateClient().PostAsync("/api/inbound-email/postmark", content);
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized, "the body used to be parsed first, so a malformed one answered 400");
+    }
+
+    [Fact]
+    public async Task A_workspace_can_have_at_most_ten_pickups()
+    {
+        var http = factory.ClientFor(DocumentEngineTestFactory.OrgB);
+        var created = await http.PostAsJsonAsync("/api/flows", new CreateFlowRequest("Pickup cap"));
+        var flowId = (await created.Content.ReadFromJsonAsync<FlowDto>(DocumentJson.Options))!.Id;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ProcuLinkDbContext>();
+            var now = DateTime.UtcNow;
+            for (var n = 0; n < 10; n++)
+                db.FlowIntakes.Add(new FlowIntake { Id = Guid.NewGuid(), OrgId = DocumentEngineTestFactory.OrgB, FlowId = flowId, Kind = IntakeKind.Pickups[n % IntakeKind.Pickups.Length], CreatedAt = now, UpdatedAt = now });
+            await db.SaveChangesAsync();
+        }
+
+        var refused = await http.PostAsJsonAsync($"/api/flows/{flowId}/intakes", new
+        {
+            kind = "sftp", config = new { host = "sftp.example.test", username = "u" }, credentials = new { password = "pw" },
+        });
+
+        refused.StatusCode.Should().Be((HttpStatusCode)422);
+        (await refused.Content.ReadAsStringAsync()).Should().Contain("You can have up to 10 pickups in a workspace.");
+    }
+
+    [Fact]
     public async Task Pickup_credentials_are_kept_secret()
     {
         var (http, flowId) = await NewFlow();

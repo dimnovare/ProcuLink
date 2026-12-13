@@ -354,10 +354,10 @@ public sealed class InboundAddressServiceTests
     // ── 5. Backfill: keep existing mail working, on a clock ──────────────────
 
     [Fact]
-    public async Task Backfill_GivesEveryOrgAPrimaryAndRegistersItsSlugWithAnExpiry()
+    public async Task Backfill_GivesEveryOrgAPrimary_AndMintsNoGuessableSlugAddress()
     {
         await using var db = CreateDb();
-        var orgId = await SeedOrgAsync(db, "legacy-org-1234");
+        var orgId = await SeedOrgAsync(db, "new-org-1234");
         var service = InboundAddressTestHarness.Create(db);
 
         await service.BackfillMissingAsync(default);
@@ -365,20 +365,10 @@ public sealed class InboundAddressServiceTests
         var rows = await db.OrgInboundAddresses.AsNoTracking()
             .Where(a => a.OrganisationId == orgId).ToListAsync();
 
-        rows.Should().HaveCount(2);
-        rows.Should().ContainSingle(r => r.Kind == InboundAddressKind.Primary)
-            .Which.ExpiresAt.Should().BeNull("a minted address is the permanent one");
-
-        var legacy = rows.Should().ContainSingle(r => r.Kind == InboundAddressKind.LegacySlug).Subject;
-        legacy.ExpiresAt.Should().NotBeNull(
-            "the guessable scheme has to retire itself; leaving it open-ended would mean it survives " +
-            "as long as nobody remembers to end it");
-        legacy.ExpiresAt.Should().BeAfter(DateTime.UtcNow);
-
-        // The whole point of the overlap: mail already addressed to the slug keeps arriving.
-        var lookup = await service.ResolveAsync("legacy-org-1234", default);
-        lookup.Status.Should().Be(InboundAddressLookupStatus.Resolved);
-        lookup.OrgId.Should().Be(orgId);
+        rows.Should().ContainSingle().Which.Kind.Should().Be(InboundAddressKind.Primary);
+        (await service.ResolveAsync("new-org-1234", default)).Status
+            .Should().NotBe(InboundAddressLookupStatus.Resolved,
+                "the slug is workspace name + 4 hex; an outsider could guess it");
     }
 
     [Fact]
@@ -391,9 +381,9 @@ public sealed class InboundAddressServiceTests
         var first = await service.BackfillMissingAsync(default);
         var second = await service.BackfillMissingAsync(default);
 
-        first.Should().Be(2);
+        first.Should().Be(1);
         second.Should().Be(0, "a second boot must not mint a second address for the same org");
-        (await db.OrgInboundAddresses.CountAsync(a => a.OrganisationId == orgId)).Should().Be(2);
+        (await db.OrgInboundAddresses.CountAsync(a => a.OrganisationId == orgId)).Should().Be(1);
     }
 
     [Fact]

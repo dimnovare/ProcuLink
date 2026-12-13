@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -31,6 +32,13 @@ public sealed class LookupsController(ProcuLinkDbContext db, ICurrentTenantServi
     private static IActionResult Invalid(string detail) => new UnprocessableEntityObjectResult(new { error = "lookup_invalid", detail });
 
     private static IActionResult NotFoundResult() => new NotFoundObjectResult(new { error = "lookup_not_found" });
+
+    /// <summary>Who changed which lookup, by name; never the table values. Does not save.</summary>
+    private void Audit(Lookup l, string action) => db.AuditEvents.Add(new AuditEvent
+    {
+        Id = Guid.NewGuid(), OrgId = l.OrgId, EntityType = "Lookup", EntityId = l.Id, Action = action, CreatedAt = DateTime.UtcNow,
+        Payload = JsonSerializer.SerializeToDocument(new { lookup = l.Name, by = tenant.ClerkUserId }),
+    });
 
     /// <summary>Copies a valid request onto <paramref name="l"/>; returns the refusal, or null.</summary>
     private static IActionResult? Apply(Lookup l, LookupRequest request)
@@ -69,6 +77,7 @@ public sealed class LookupsController(ProcuLinkDbContext db, ICurrentTenantServi
         var lookup = new Lookup { Id = Guid.NewGuid(), OrgId = tenant.OrganisationId, CreatedAt = DateTime.UtcNow };
         if (Apply(lookup, request) is { } rejected) return rejected;
         db.Set<Lookup>().Add(lookup);
+        Audit(lookup, "lookup.created");
         await db.SaveChangesAsync(ct);
         return Created($"/api/lookups/{lookup.Id}", ToDto(lookup));
     }
@@ -90,6 +99,7 @@ public sealed class LookupsController(ProcuLinkDbContext db, ICurrentTenantServi
         var lookup = await db.Set<Lookup>().FirstOrDefaultAsync(l => l.OrgId == orgId && l.Id == id, ct);
         if (lookup is null) return NotFoundResult();
         if (Apply(lookup, request) is { } rejected) return rejected;
+        Audit(lookup, "lookup.changed");
         await db.SaveChangesAsync(ct);
         return Ok(ToDto(lookup));
     }
@@ -106,6 +116,7 @@ public sealed class LookupsController(ProcuLinkDbContext db, ICurrentTenantServi
             return Conflict(new { error = "lookup_in_use" });
 
         db.Set<Lookup>().Remove(lookup);
+        Audit(lookup, "lookup.removed");
         await db.SaveChangesAsync(ct);
         return NoContent();
     }
