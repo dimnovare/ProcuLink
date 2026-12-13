@@ -45,7 +45,7 @@ public sealed class ImapPickupSource(OutboundRequestGuard guard, DocumentEngineG
                 credentials.TryGetProperty("password", out var p) ? p.GetString() ?? "" : "", ct);
             var folder = await client.GetFolderAsync(config["folder"]!.GetValue<string>(), ct);
             await folder.OpenAsync(FolderAccess.ReadWrite, ct);
-            return new Session(client, folder, folder.UidValidity, config["fromFilter"]?.GetValue<string>(), config["subjectFilter"]?.GetValue<string>(),
+            return new Session(client, folder, host, folder.UidValidity, config["fromFilter"]?.GetValue<string>(), config["subjectFilter"]?.GetValue<string>(),
                 gate.AcceptedFormats(intake.OrgId));
         }
         catch
@@ -72,7 +72,7 @@ public sealed class ImapPickupSource(OutboundRequestGuard guard, DocumentEngineG
         return Any(Terms(fromFilter), senders) && Any(Terms(subjectFilter), [subject ?? ""]);
     }
 
-    private sealed class Session(ImapClient client, IMailFolder folder, uint uidValidity, string? fromFilter, string? subjectFilter, IReadOnlyList<string> accepted) : IPickupSession
+    private sealed class Session(ImapClient client, IMailFolder folder, string host, uint uidValidity, string? fromFilter, string? subjectFilter, IReadOnlyList<string> accepted) : IPickupSession
     {
         private readonly Dictionary<string, (UniqueId Uid, BodyPartBasic Part)> _parts = [];
         private readonly Dictionary<UniqueId, int> _open = [];
@@ -90,7 +90,7 @@ public sealed class ImapPickupSource(OutboundRequestGuard guard, DocumentEngineG
                 var senders = m.Envelope.From.Mailboxes.Select(b => b.Address).ToList();
                 if (!Matches(fromFilter, subjectFilter, senders, m.Envelope.Subject)) continue;
                 // MimeKit's HeaderList keeps the message's order, so the first Authentication-Results is the topmost.
-                var unconfirmed = !SenderAuthentication.Mailbox(m.Headers?.Select(h => (h.Field, h.Value)) ?? [], senders.FirstOrDefault());
+                var unconfirmed = !SenderAuthentication.Mailbox(m.Headers?.Select(h => (h.Field, h.Value)) ?? [], senders.FirstOrDefault(), host);
 
                 var readable = m.Attachments.Where(a => Readable(a.FileName, accepted)).ToList();
                 var bodyOnly = readable.Count == 0 && accepted.Contains("txt");

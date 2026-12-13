@@ -185,6 +185,8 @@ public class ProcuLinkDbContext : DbContext, IDataProtectionKeyContext
     public DbSet<WorkerHealthAlertCooldown>      WorkerHealthAlertCooldowns    { get; set; } = null!;
     // ── Platform audit: receipts that must outlive the organisation they record ─
     public DbSet<PlatformAuditEvent>             PlatformAuditEvents           { get; set; } = null!;
+    // ── One free trial per person: survives the workspace it was given to ─
+    public DbSet<TrialGrant>                     TrialGrants                   { get; set; } = null!;
 
     // ── Document engine ──────────────────────────────────────────────────────
     public DbSet<Flow>                           Flows                         { get; set; } = null!;
@@ -1155,6 +1157,17 @@ public class ProcuLinkDbContext : DbContext, IDataProtectionKeyContext
             b.Property(x => x.SubjectClerkOrgId).HasColumnName("subject_clerk_org_id").HasMaxLength(200);
             b.HasIndex(x => x.SubjectOrgId);
             b.HasIndex(x => x.SubjectClerkOrgId);
+        });
+
+        // ── trial_grants ───────────────────────────────────────────────
+        // Deliberately NOT org-scoped (see TrialGrant): a grant outlives its workspace.
+        modelBuilder.Entity<TrialGrant>(b =>
+        {
+            b.ToTable("trial_grants");
+            b.HasKey(x => x.Id);
+            b.Property(x => x.Id).HasColumnName("email_hash").HasMaxLength(64).IsRequired();
+            b.Property(x => x.FirstOrgId).HasColumnName("first_org_id");
+            b.Property(x => x.GrantedAt).HasColumnName("granted_at").HasColumnType("timestamptz");
         });
 
         // ── worker_health_alert_cooldowns ──────────────────────────────

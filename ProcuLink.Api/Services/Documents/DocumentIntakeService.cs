@@ -36,6 +36,9 @@ public sealed class DocumentIntakeService(
         if (!await db.Flows.AnyAsync(f => f.OrgId == orgId && f.Id == flowId, ct)) return new(null, "flow_not_found", null);
 
         var limit = await billing.CheckOrderLimitAsync(orgId, ct);
+        // A trial counts a document from the moment it is received, so a burst of files cannot pass its cap before the reads finish.
+        if (limit is { Allowed: true, Plan: PlanConstants.Pilot } && !await HasRoomForAsync(orgId, 1 + await UnreadUnitsAsync(orgId, ct), ct))
+            limit = limit with { Allowed = false, PilotExpired = true };
         if (!limit.Allowed) return new(null, limit.RefusalCode, limit);
 
         try
@@ -57,6 +60,11 @@ public sealed class DocumentIntakeService(
         var status = await billing.GetStatusAsync(orgId, ct);
         return status.CanProcessOrders && (status.Plan != PlanConstants.Pilot || status.OrdersThisMonth + units <= status.OrderLimit);
     }
+
+    private Task<int> UnreadUnitsAsync(Guid orgId, CancellationToken ct) =>
+        db.FlowDocuments
+            .Where(d => d.OrgId == orgId && !d.IsSample && d.ReadAt == null && (d.Status == DocumentStatus.Received || d.Status == DocumentStatus.Reading))
+            .SumAsync(d => d.BillingUnits, ct);
 
     public async Task<FlowDocument> AcceptAsync(
         Guid orgId, Guid flowId, Stream content, string fileName, string contentType,

@@ -134,7 +134,8 @@ public sealed class OutlookPickupSource(
             var listed = (await graph.GetAsync($"{Graph}me/messages/{Uri.EscapeDataString(id)}?$select=internetMessageHeaders", ct))["internetMessageHeaders"]?.AsArray();
             var headers = (listed ?? new JsonArray())
                 .Select(h => (h?["name"]?.GetValue<string>() ?? "", h?["value"]?.GetValue<string>() ?? ""));
-            var unconfirmed = !SenderAuthentication.Mailbox(headers, sender);
+            // Graph reads only Microsoft 365 / Outlook mailboxes, and Microsoft stamps its own on delivery.
+            var unconfirmed = !SenderAuthentication.Mailbox(headers, sender, "outlook.office365.com");
 
             var readable = new List<(string Id, string Name)>();
             if (m["hasAttachments"]?.GetValue<bool>() == true)

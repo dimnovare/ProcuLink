@@ -18,10 +18,11 @@ public class DocumentSubmitTests : IClassFixture<DocumentEngineTestFactory>
 
     public DocumentSubmitTests(DocumentEngineTestFactory factory) => _factory = factory;
 
-    private async Task<(IServiceScope Scope, Guid FlowId)> ScopeWithFlow(LimitCheckResult limit)
+    private async Task<(IServiceScope Scope, Guid FlowId)> ScopeWithFlow(LimitCheckResult limit, Func<BillingStatus>? status = null)
     {
         var billing = new Mock<IBillingService>();
         billing.Setup(b => b.CheckOrderLimitAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ReturnsAsync(limit);
+        if (status is not null) billing.Setup(b => b.GetStatusAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ReturnsAsync(status);
         var host = _factory.WithWebHostBuilder(b => b.ConfigureServices(s =>
         {
             s.AddScoped(_ => billing.Object);
@@ -71,6 +72,29 @@ public class DocumentSubmitTests : IClassFixture<DocumentEngineTestFactory>
     }
 
     private sealed class StubController : ControllerBase;
+
+    [Fact]
+    public async Task A_trial_refuses_its_21st_document_while_the_first_20_are_still_unread()
+    {
+        var others = 0;
+        // Nothing read yet, so the status alone would let every file in; the cap is 20 on top of any unread file another test left.
+        var (scope, flowId) = await ScopeWithFlow(new LimitCheckResult(true, false, "pilot", 20),
+            () => new BillingStatus("pilot", "trialing", 0, 20 + others, 0, 1, null, null, false, false, false, true, true, null, null, 0, 0, false, false));
+        using var _ = scope;
+        var db = scope.ServiceProvider.GetRequiredService<ProcuLinkDbContext>();
+        others = await db.FlowDocuments.Where(d => d.OrgId == DocumentEngineTestFactory.OrgA && !d.IsSample && d.ReadAt == null
+            && (d.Status == DocumentStatus.Received || d.Status == DocumentStatus.Reading)).SumAsync(d => d.BillingUnits);
+        var now = DateTime.UtcNow;
+        db.FlowDocuments.AddRange(Enumerable.Range(1, 19).Select(i => new FlowDocument
+        {
+            Id = Guid.NewGuid(), OrgId = DocumentEngineTestFactory.OrgA, FlowId = flowId, FileName = $"synthetic-{i}.csv",
+            BillingUnits = 1, Status = DocumentStatus.Received, CreatedAt = now, UpdatedAt = now,
+        }));
+        await db.SaveChangesAsync();
+
+        Assert.Null((await Submit(scope, flowId, "upload", null)).Error);
+        Assert.Equal("pilot_expired", (await Submit(scope, flowId, "upload", null)).Error);
+    }
 
     [Fact]
     public async Task Submit_records_the_source()

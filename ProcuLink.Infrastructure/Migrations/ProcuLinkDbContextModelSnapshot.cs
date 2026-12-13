@@ -4630,6 +4630,26 @@ namespace ProcuLink.Infrastructure.Migrations
                     b.ToTable("tenant_api_keys", (string)null);
                 });
 
+            modelBuilder.Entity("ProcuLink.Core.Entities.TrialGrant", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("email_hash");
+
+                    b.Property<Guid>("FirstOrgId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("first_org_id");
+
+                    b.Property<DateTime>("GrantedAt")
+                        .HasColumnType("timestamptz")
+                        .HasColumnName("granted_at");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("trial_grants", (string)null);
+                });
+
             modelBuilder.Entity("ProcuLink.Core.Entities.WorkerHealthAlertCooldown", b =>
                 {
                     b.Property<string>("AlertKey")
