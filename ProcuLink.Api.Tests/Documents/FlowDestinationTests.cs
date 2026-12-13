@@ -19,6 +19,7 @@ using ProcuLink.Core.Services.Google;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using ProcuLink.Core.Services.Delivery;
+using ProcuLink.Core.Services.Email;
 using Xunit;
 using static ProcuLink.Api.Services.Documents.FlowDestinationService;
 using static ProcuLink.Api.Tests.Documents.DocumentEngineTestFactory;
@@ -57,7 +58,7 @@ public class FlowDestinationTests(DocumentEngineTestFactory factory) : IClassFix
         d.ConfigJson = """{"toAddresses":["a@example.com"],"subjectTemplate":"Invoice {fileName}","bodyTemplate":"Hi","attachmentFileName":"x.csv"}""";
         var kept = ToDeliveryConfig(d, "Flow", test: true);
         Subject(kept).Should().Be("[TEST] Invoice {fileName}");
-        Body(kept).Should().Be("Hi");
+        Body(kept).Should().EndWith("Hi");
         Json(kept).TryGetProperty("attachmentFileName", out _).Should().BeFalse();
 
         d.ConfigJson = """{"toAddresses":["a@example.com"],"subjectTemplate":"  ","bodyTemplate":""}""";
@@ -199,8 +200,33 @@ public class FlowDestinationTests(DocumentEngineTestFactory factory) : IClassFix
 
         var result = await service.TestAsync(OrgA, d.Id, default);
 
-        result!.Success.Should().BeTrue();
+        result!.Value.Result.Success.Should().BeTrue();
         fake.Requests.Should().ContainSingle().Which.Method.Should().Be(HttpMethod.Get);
+    }
+
+    [Fact]
+    public async Task An_email_test_goes_only_to_the_person_testing()
+    {
+        await using var db = new ProcuLinkDbContext(new DbContextOptionsBuilder<ProcuLinkDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var d = new FlowDestination { Id = Guid.NewGuid(), OrgId = OrgA, Name = "Supplier", Protocol = DeliveryProtocolConstants.Email, ConfigJson = """{"toAddresses":["buyer@supplier.example"]}""" };
+        db.Set<FlowDestination>().Add(d);
+        db.Set<NotificationSetting>().Add(new NotificationSetting { Id = Guid.NewGuid(), OrgId = OrgA, ClerkUserId = "user_synced", Email = "synced@example.com" });
+        await db.SaveChangesAsync();
+        var sent = new List<EmailApiMessage>();
+        var email = new Mock<IEmailApiClient>();
+        email.SetupGet(e => e.IsConfigured).Returns(true);
+        email.SetupGet(e => e.DefaultFrom).Returns("orders@example.com");
+        email.Setup(e => e.SendAsync(It.IsAny<EmailApiMessage>(), It.IsAny<CancellationToken>())).Callback<EmailApiMessage, CancellationToken>((m, _) => sent.Add(m)).ReturnsAsync(new EmailApiResult(true, null, 200));
+        var service = new FlowDestinationService(db, null!, [new EmailApiDeliveryDispatcher(email.Object, NullLogger<EmailApiDeliveryDispatcher>.Instance)], Availability(), null!);
+
+        (await service.TestAsync(OrgA, d.Id, default, by: "user_claim", byEmail: "me@example.com"))!.Value.SentTo.Should().Be("me@example.com");
+        (await service.TestAsync(OrgA, d.Id, default, by: "user_synced"))!.Value.SentTo.Should().Be("synced@example.com");
+        var unknown = (await service.TestAsync(OrgA, d.Id, default, by: "user_unknown"))!.Value;
+
+        unknown.Result.Success.Should().BeFalse();
+        sent.Select(m => string.Join(",", m.To)).Should().Equal("me@example.com", "synced@example.com");
+        sent[0].Subject.Should().StartWith("[TEST] ");
+        sent[0].TextBody.Should().StartWith("This is a test sent only to you. Real documents go to buyer@supplier.example.");
     }
 
     [Fact]
@@ -211,7 +237,7 @@ public class FlowDestinationTests(DocumentEngineTestFactory factory) : IClassFix
         db.Set<FlowDestination>().Add(d);
         await db.SaveChangesAsync();
 
-        var result = await new FlowDestinationService(db, null!, [], Availability(), null!).TestAsync(OrgA, d.Id, default, by: "user_tester");
+        var result = (await new FlowDestinationService(db, null!, [], Availability(), null!).TestAsync(OrgA, d.Id, default, by: "user_tester"))?.Result;
 
         var payload = db.AuditEvents.Single(e => e.Action == "destination.tested").Payload!.RootElement;
         payload.GetProperty("success").GetBoolean().Should().BeFalse();

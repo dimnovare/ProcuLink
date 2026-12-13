@@ -33,7 +33,8 @@ public sealed class DestinationException(string code, string? detail = null) : E
 /// <summary>Org-level reusable destinations. Delivery itself is the existing dispatchers'; this only stores, validates and test-sends.</summary>
 public sealed class FlowDestinationService(
     ProcuLinkDbContext db, DeliveryEncryptionService encryption, IEnumerable<IDeliveryDispatcher> dispatchers,
-    LinkedAccountAvailability availability, IMicrosoftDriveLinks links)
+    LinkedAccountAvailability availability, IMicrosoftDriveLinks links,
+    IHttpClientFactory? http = null, IConfiguration? config = null, ILogger<FlowDestinationService>? log = null)
 {
     public const string TestFileName = "TEST_proculink-test.txt";
     public const string TestFileContent = "ProcuLink test send. This file is a test and contains no document data.\n";
@@ -287,7 +288,8 @@ public sealed class FlowDestinationService(
 
     /// <param name="documentLanguage">The document's language (<see cref="DocumentLanguage.Of"/>): an email's default message is in it,
     /// unless the destination names a <c>language</c>. Null (a test send): the destination's language, else English.</param>
-    public static SupplierDeliveryConfig ToDeliveryConfig(FlowDestination d, string flowName, bool test, string? documentLanguage = null)
+    /// <param name="testTo">An email test goes to this address only (the person testing), never to the saved recipients; none: to nobody.</param>
+    public static SupplierDeliveryConfig ToDeliveryConfig(FlowDestination d, string flowName, bool test, string? documentLanguage = null, string? testTo = null)
     {
         var json = JsonNode.Parse(d.ConfigJson) as JsonObject ?? new JsonObject();
         if (d.Protocol == DeliveryProtocolConstants.Email)
@@ -295,7 +297,9 @@ public sealed class FlowDestinationService(
             // The user's subject and message win; a blank or absent one falls back to a neutral default.
             var language = DocumentLanguage.Known(Text(json, "language")) ?? documentLanguage ?? DocumentLanguage.English;
             json["subjectTemplate"] = (test ? "[TEST] " : "") + (Text(json, "subjectTemplate") ?? $"{flowName} — {{fileName}}");
-            json["bodyTemplate"] = Text(json, "bodyTemplate") ?? DocumentLanguage.Text(language, "Attached: {fileName}. Sent by ProcuLink.");
+            json["bodyTemplate"] = (test ? $"This is a test sent only to you. Real documents go to {string.Join(", ", EmailApiDeliveryDispatcher.Recipients(d.ConfigJson))}.\n\n" : "")
+                + (Text(json, "bodyTemplate") ?? DocumentLanguage.Text(language, "Attached: {fileName}. Sent by ProcuLink."));
+            if (test) json["toAddresses"] = testTo is null ? new JsonArray() : new JsonArray(testTo);
             json.Remove("attachmentFileName"); // the delivery's own file name (or the TEST_ name) wins
         }
         else if (d.Protocol is DeliveryProtocolConstants.GoogleSheets or DeliveryProtocolConstants.Ksef or DeliveryProtocolConstants.B2Brouter)
@@ -346,15 +350,24 @@ public sealed class FlowDestinationService(
             ? ""
             : encryption.Decrypt(d.EncryptedCredentials, new CredentialScope(d.OrgId, Purpose, d.Id));
 
-    /// <summary>Null when the destination is not this org's. The send is real; only its content is marked as a test (a given <paramref name="payload"/> goes as <c>TEST_</c> + its file name).</summary>
-    public async Task<DeliveryResult?> TestAsync(Guid orgId, Guid id, CancellationToken ct, TestPayload? payload = null, string? by = null)
+    /// <summary>Null when the destination is not this org's. The send is real; only its content is marked as a test (a given <paramref name="payload"/> goes as <c>TEST_</c> + its file name).
+    /// An email test goes only to the person testing (<paramref name="byEmail"/>, else the address the daily member sync stored, else their first verified address in Clerk), returned as <c>SentTo</c>.</summary>
+    public async Task<(DeliveryResult Result, string? SentTo)?> TestAsync(Guid orgId, Guid id, CancellationToken ct, TestPayload? payload = null, string? by = null, string? byEmail = null)
     {
         var d = await db.Set<FlowDestination>().FirstOrDefaultAsync(x => x.OrgId == orgId && x.Id == id, ct);
         if (d is null) return null;
 
+        var isEmail = d.Protocol == DeliveryProtocolConstants.Email;
+        if (isEmail && byEmail is null && by is not null)
+            byEmail = await db.Set<NotificationSetting>().Where(s => s.OrgId == orgId && s.ClerkUserId == by).Select(s => s.Email).FirstOrDefaultAsync(ct)
+                ?? (http is null || log is null || config?["Clerk:SecretKey"] is not { Length: > 0 } key ? null
+                    : (await ClerkUserEmails.FetchVerifiedAsync(http.CreateClient("clerk"), key, by, log, ct))?.FirstOrDefault());
+
         DeliveryResult result;
         var dispatcher = dispatchers.FirstOrDefault(x => x.Protocol == d.Protocol);
-        if (dispatcher is null)
+        if (isEmail && string.IsNullOrWhiteSpace(byEmail))
+            result = new DeliveryResult(false, "We could not find your email address, so the test was not sent. A test email goes only to you.");
+        else if (dispatcher is null)
             result = new DeliveryResult(false, "No dispatcher registered for this destination.");
         else
             try
@@ -366,7 +379,7 @@ public sealed class FlowDestinationService(
                 result = await dispatcher.DispatchAsync(
                     payload?.Content ?? Encoding.UTF8.GetBytes(TestFileContent),
                     payload is null ? TestFileName : "TEST_" + payload.FileName, payload?.ContentType ?? "text/plain",
-                    ToDeliveryConfig(d, d.Name, test: true), DecryptCredentials(d), ct, isTestFire: false);
+                    ToDeliveryConfig(d, d.Name, test: true, testTo: byEmail), DecryptCredentials(d), ct, isTestFire: false);
             }
             catch (CredentialUnbindableException)
             {
@@ -384,7 +397,7 @@ public sealed class FlowDestinationService(
                 destinationId = d.Id, destination = d.Name, protocol = d.Protocol, by }),
         });
         await db.SaveChangesAsync(ct);
-        return result;
+        return (result, isEmail && result.Success ? byEmail : null);
     }
 }
 

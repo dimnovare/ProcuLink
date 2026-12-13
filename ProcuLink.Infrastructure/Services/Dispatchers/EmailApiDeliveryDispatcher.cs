@@ -37,10 +37,13 @@ public sealed class EmailApiDeliveryDispatcher : IDeliveryDispatcher
     public const int MaxRecipients = 10;
 
     /// <summary>How many addresses <paramref name="configJson"/> sends to, read as a send reads it; 0 when it cannot be read.</summary>
-    public static int RecipientCount(string configJson)
+    public static int RecipientCount(string configJson) => Recipients(configJson).Count;
+
+    /// <summary>The addresses <paramref name="configJson"/> sends to, read as a send reads it; empty when it cannot be read.</summary>
+    public static List<string> Recipients(string configJson)
     {
-        try { return JsonSerializer.Deserialize<EmailDeliveryConfig>(configJson, JsonOpts) is { } cfg ? ParseRecipients(cfg.ToAddresses).Count : 0; }
-        catch (Exception e) when (e is JsonException or InvalidOperationException) { return 0; }
+        try { return JsonSerializer.Deserialize<EmailDeliveryConfig>(configJson, JsonOpts) is { } cfg ? ParseRecipients(cfg.ToAddresses) : []; }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return []; }
     }
 
     // Only a deterministic Message-ID is set. Receiving-MTA dedup on a caller-supplied
