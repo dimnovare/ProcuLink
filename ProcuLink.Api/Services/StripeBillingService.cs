@@ -308,7 +308,7 @@ public sealed class StripeBillingService : IBillingService
         if (string.IsNullOrWhiteSpace(priceId))
             throw new InvalidOperationException($"Stripe {interval} price ID not configured for plan '{plan}'.");
 
-        var org = await LoadOrgAsync(orgId, asTracking: false, ct);
+        var org = await LoadOrgAsync(orgId, asTracking: true, ct);
 
         // An org that already pays changes plan ON its live subscription. Checkout always opens a
         // NEW subscription, and nothing cancelled the old one, so an upgrade billed both plans.
@@ -320,6 +320,23 @@ public sealed class StripeBillingService : IBillingService
             if (PlanConstants.IsDowngrade(org.Plan, plan))
                 throw new InvalidOperationException("plan_downgrade_not_allowed");
             return await ChangeSubscriptionPriceAsync(live, priceId, plan, interval, frontendUrl, ct);
+        }
+
+        // One Stripe customer per workspace, made before its first Checkout and kept, so two Checkout
+        // pages open at once pay into the same customer. A subscription running on that customer that
+        // this workspace does not track yet (another page was paid first) refuses a new Checkout.
+        if (org.StripeCustomerId is null)
+        {
+            var customers = _stripeClient is null ? new CustomerService() : new CustomerService(_stripeClient);
+            var customer = await customers.CreateAsync(
+                new CustomerCreateOptions { Metadata = new Dictionary<string, string> { ["org_id"] = orgId.ToString() } },
+                new RequestOptions { IdempotencyKey = $"customer:{orgId}" }, ct);
+            org.StripeCustomerId = customer.Id;
+            await _db.SaveChangesAsync(ct);
+        }
+        else if (await HasRunningSubscriptionAsync(org.StripeCustomerId, null, ct) == true)
+        {
+            throw new InvalidOperationException("subscription_exists");
         }
 
         // success_url routes to /welcome so the frontend can show the upgraded banner.
@@ -349,10 +366,8 @@ public sealed class StripeBillingService : IBillingService
             SuccessUrl = $"{frontendUrl}/welcome?upgraded={plan}&interval={interval}&session_id={{CHECKOUT_SESSION_ID}}",
             CancelUrl  = $"{frontendUrl}/settings",
             AllowPromotionCodes = true,
+            Customer = org.StripeCustomerId,
         };
-
-        if (org.StripeCustomerId is not null)
-            options.Customer = org.StripeCustomerId;
 
         var service = _stripeClient is null ? new SessionService() : new SessionService(_stripeClient);
         var session = await service.CreateAsync(options, cancellationToken: ct);
@@ -377,7 +392,7 @@ public sealed class StripeBillingService : IBillingService
         }
     }
 
-    private static bool IsRunning(Subscription sub) => sub.Status is not ("canceled" or "incomplete_expired");
+    internal static bool IsRunning(Subscription sub) => sub.Status is not ("canceled" or "incomplete_expired");
 
     public async Task<bool?> HasRunningSubscriptionAsync(
         string? stripeCustomerId, string? stripeSubscriptionId, CancellationToken ct = default)
@@ -787,6 +802,33 @@ public sealed class StripeBillingService : IBillingService
             orgId, clamped, amountCents, item.Id, billingKey);
 
         return new OverageBillingResult(orgId, billingKey, clamped, amountCents, AlreadyBilled: false, StripeItemId: item.Id);
+    }
+
+    public async Task InvoicePendingOverageAsync(Guid orgId, string subscriptionId, string? paymentMethodId, CancellationToken ct = default)
+    {
+        var org = await LoadOrgAsync(orgId, asTracking: false, ct);
+        var invoices = _stripeClient is null ? new InvoiceService() : new InvoiceService(_stripeClient);
+        var invoice = await invoices.CreateAsync(new InvoiceCreateOptions
+        {
+            Customer                    = org.StripeCustomerId,
+            Currency                    = "eur",
+            CollectionMethod            = "charge_automatically",
+            PendingInvoiceItemsBehavior = "include",
+            DefaultPaymentMethod        = paymentMethodId,
+            AutoAdvance                 = true,
+            Metadata = new Dictionary<string, string>
+            {
+                ["org_id"]          = orgId.ToString(),
+                ["subscription_id"] = subscriptionId,
+                ["kind"]            = "final_overage",
+            },
+        }, new RequestOptions { IdempotencyKey = $"final-overage:{subscriptionId}" }, ct);
+
+        // A replay within Stripe's idempotency window gets the same invoice back, perhaps already finalised.
+        if (invoice.Status == "draft")
+            await invoices.FinalizeInvoiceAsync(invoice.Id, new InvoiceFinalizeOptions { AutoAdvance = true }, cancellationToken: ct);
+        _logger.LogInformation("Final-period overage invoice {InvoiceId} for org {OrgId}, ended subscription {SubId}.",
+            invoice.Id, orgId, subscriptionId);
     }
 
     /// <summary>
